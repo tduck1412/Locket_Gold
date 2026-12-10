@@ -1,0 +1,344 @@
+"""Backend contract tests for Tduc Locket.
+
+Network and the Gemini provider are mocked so no key is used and no real
+request is made. These assert the HTTP contract the Shadowrocket client relies
+on: status codes, error codes, output URL shape, and real pixel output.
+"""
+import importlib
+import io
+import os
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+os.environ.setdefault("GEMINI_API_KEY", "test-key")
+os.environ.setdefault("APP_ACCESS_TOKEN", "test-token-abcdefghijklmnop")
+os.environ.setdefault("DATA_DIR", "/tmp/tduc-test-generated")
+
+import app as appmod  # noqa: E402
+from backend import net, gemini  # noqa: E402
+
+AUTH = {"Authorization": "Bearer " + os.environ["APP_ACCESS_TOKEN"]}
+IMG = "https://firebasestorage.googleapis.com/v0/b/x/o/photo.jpg?alt=media"
+
+
+def _png_bytes(color=(200, 120, 80), size=(512, 512)):
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _jpeg_bytes(color=(80, 160, 200), size=(600, 800)):
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+@pytest.fixture
+def client(monkeypatch):
+    def fake_validate(url, hosts, timeout=3):
+        return net.validate_input_url.__wrapped__ if False else _FakeUrl(url)
+
+    class _FakeUrl:
+        def __init__(self, url):
+            self.url, self.host, self.path, self.query, self.addresses = url, "firebasestorage.googleapis.com", "/", "", ("1.1.1.1",)
+
+    monkeypatch.setattr(net, "validate_input_url", lambda url, hosts, timeout=3: _FakeUrl(url))
+    monkeypatch.setattr(net, "download_image", lambda url, **k: (_jpeg_bytes(), "image/jpeg"))
+    monkeypatch.setattr(gemini, "edit_image", lambda *a, **k: (_png_bytes((10, 220, 90)), "image/png"))
+    # Reset shared rate-limit / concurrency state so tests are independent.
+    appmod._times.clear()
+    appmod._in_flight = 0
+    return TestClient(appmod.app)
+
+
+def test_health(client):
+    r = client.get("/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] and body["compositionConfigured"] and body["configured"]
+
+
+def test_edit_happy_path(client):
+    r = client.post("/v1/images/edit", headers=AUTH, json={"imageUrl": IMG, "prompt": "make it a watercolor"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["expiresInSeconds"] > 0
+    import re
+    m = re.search(r"/images/([A-Za-z0-9_-]{24,128}\.png)$", body["outputUrl"])
+    assert m, body["outputUrl"]
+    # the generated image is served and is a real PNG
+    got = client.get("/images/" + m.group(1))
+    assert got.status_code == 200 and got.headers["content-type"] == "image/png"
+    with Image.open(io.BytesIO(got.content)) as im:
+        assert im.format == "PNG" and im.size[0] > 0
+
+
+def test_edit_requires_auth(monkeypatch, client):
+    r = client.post("/v1/images/edit", json={"imageUrl": IMG, "prompt": "x"})
+    assert r.status_code == 401
+    assert r.json()["error"]["code"] == "unauthorized"
+
+
+def test_edit_invalid_input(client):
+    r = client.post("/v1/images/edit", headers=AUTH, json={"imageUrl": IMG})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_input"
+
+
+def test_edit_invalid_content_type(client):
+    r = client.post("/v1/images/edit", headers={**AUTH, "Content-Type": "text/plain"}, data="hello")
+    assert r.status_code == 415 and r.json()["error"]["code"] == "invalid_content_type"
+
+
+def test_edit_invalid_json(client):
+    r = client.post("/v1/images/edit", headers={**AUTH, "Content-Type": "application/json"}, data="{bad")
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_json"
+
+
+def test_edit_provider_blocked(client, monkeypatch):
+    def blocked(*a, **k):
+        raise gemini.ProviderError("generation_blocked", "nope")
+    monkeypatch.setattr(gemini, "edit_image", blocked)
+    r = client.post("/v1/images/edit", headers=AUTH, json={"imageUrl": IMG, "prompt": "x"})
+    assert r.status_code == 422 and r.json()["error"]["code"] == "generation_blocked"
+
+
+def test_edit_provider_rate_limited(client, monkeypatch):
+    def limited(*a, **k):
+        raise gemini.ProviderError("provider_rate_limited", "429")
+    monkeypatch.setattr(gemini, "edit_image", limited)
+    r = client.post("/v1/images/edit", headers=AUTH, json={"imageUrl": IMG, "prompt": "x"})
+    assert r.status_code == 429 and r.json()["error"]["code"] == "provider_rate_limited"
+
+
+def test_edit_download_failed(client, monkeypatch):
+    def fail(url, **k):
+        raise net.DownloadError("image_download_failed", "boom")
+    monkeypatch.setattr(net, "download_image", fail)
+    r = client.post("/v1/images/edit", headers=AUTH, json={"imageUrl": IMG, "prompt": "x"})
+    assert r.status_code == 502 and r.json()["error"]["code"] == "image_download_failed"
+
+
+def test_compose_single_source_four_slots(client):
+    r = client.post("/v1/images/compose", headers=AUTH, json={"presetId": "photobooth_4cut", "imageUrl": IMG})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["sourceImageCount"] == 1 and body["slotCount"] == 4
+    import re
+    assert re.search(r"/images/[A-Za-z0-9_-]{24,128}\.png$", body["outputUrl"])
+
+
+def test_compose_four_sources(client):
+    r = client.post("/v1/images/compose", headers=AUTH,
+                    json={"presetId": "photobooth_4cut", "imageUrls": [IMG, IMG, IMG, IMG]})
+    assert r.status_code == 200, r.text
+    assert r.json()["sourceImageCount"] == 4 and r.json()["slotCount"] == 4
+
+
+def test_compose_single_frame(client):
+    r = client.post("/v1/images/compose", headers=AUTH, json={"presetId": "frame_classic_pb", "imageUrl": IMG})
+    assert r.status_code == 200, r.text
+    assert r.json()["slotCount"] == 1
+
+
+def test_compose_alias(client):
+    r = client.post("/v1/images/compose", headers=AUTH, json={"presetId": "pb_strawberry", "imageUrl": IMG})
+    assert r.status_code == 200, r.text
+    assert r.json()["slotCount"] == 4
+
+
+def test_compose_unknown_preset(client):
+    r = client.post("/v1/images/compose", headers=AUTH, json={"presetId": "does_not_exist", "imageUrl": IMG})
+    assert r.status_code == 400 and r.json()["error"]["code"] in ("unknown_preset", "invalid_composition")
+
+
+def test_compose_bad_count(client):
+    r = client.post("/v1/images/compose", headers=AUTH,
+                    json={"presetId": "photobooth_4cut", "imageUrls": [IMG, IMG]})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_source_count"
+    r = client.post("/v1/images/compose", headers=AUTH,
+                    json={"presetId": "photobooth_4cut", "imageUrls": [IMG, IMG, IMG]})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_source_count"
+    r = client.post("/v1/images/compose", headers=AUTH,
+                    json={"presetId": "photobooth_4cut", "imageUrls": [IMG] * 5})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_input"
+
+
+def test_compose_both_fields(client):
+    r = client.post("/v1/images/compose", headers=AUTH,
+                    json={"presetId": "photobooth_4cut", "imageUrl": IMG, "imageUrls": [IMG]})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_input"
+
+
+def test_image_not_found(client):
+    r = client.get("/images/" + "a" * 48 + ".png")
+    assert r.status_code == 404 and r.json()["error"]["code"] == "image_not_found"
+
+
+def test_method_not_allowed(client):
+    r = client.get("/v1/images/edit")
+    assert r.status_code == 405
+
+
+def test_edit_falls_back_to_next_model(client, monkeypatch):
+    calls = []
+
+    def flaky(key, model, *a, **k):
+        calls.append(model)
+        if model == "first-model":
+            raise gemini.ProviderError("provider_rate_limited", "quota")
+        return _png_bytes((5, 5, 250)), "image/png"
+    monkeypatch.setattr(appmod, "IMAGE_MODELS", ["first-model", "second-model"])
+    monkeypatch.setattr(gemini, "edit_image", flaky)
+    r = client.post("/v1/images/edit", headers=AUTH, json={"imageUrl": IMG, "prompt": "x"})
+    assert r.status_code == 200, r.text
+    assert calls == ["first-model", "second-model"]
+
+
+def test_edit_safety_block_does_not_fall_back(client, monkeypatch):
+    calls = []
+
+    def blocked(key, model, *a, **k):
+        calls.append(model)
+        raise gemini.ProviderError("generation_blocked", "no")
+    monkeypatch.setattr(appmod, "IMAGE_MODELS", ["first-model", "second-model"])
+    monkeypatch.setattr(gemini, "edit_image", blocked)
+    r = client.post("/v1/images/edit", headers=AUTH, json={"imageUrl": IMG, "prompt": "x"})
+    assert r.status_code == 422 and calls == ["first-model"]
+
+
+def test_local_filter_runs_without_provider(client, monkeypatch):
+    def must_not_call(*a, **k):
+        raise AssertionError("Gemini must not be called for a local filter")
+    monkeypatch.setattr(gemini, "edit_image", must_not_call)
+    monkeypatch.setattr(appmod, "API_KEY", "")  # works even with no AI key
+    r = client.post("/v1/images/edit", headers=AUTH,
+                    json={"imageUrl": IMG, "prompt": "watercolor", "effectId": "watercolor_art"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["processing"] == "filter" and body["effectId"] == "watercolor_art"
+
+
+def test_every_local_filter_produces_a_new_png():
+    from backend import filters
+    src = _jpeg_bytes((120, 90, 60), (640, 480))
+    for effect in filters.LOCAL_FILTERS:
+        out = filters.apply(effect, src)
+        with Image.open(io.BytesIO(out)) as im:
+            assert im.format == "PNG" and im.size == (640, 480), effect
+
+
+def test_generative_effect_without_key_is_not_configured(client, monkeypatch):
+    monkeypatch.setattr(appmod, "API_KEY", "")
+    r = client.post("/v1/images/edit", headers=AUTH,
+                    json={"imageUrl": IMG, "prompt": "add a pirate hat", "effectId": "pirate_hat"})
+    assert r.status_code == 503 and r.json()["error"]["code"] == "not_configured"
+
+
+def test_invalid_effect_id_rejected(client):
+    r = client.post("/v1/images/edit", headers=AUTH,
+                    json={"imageUrl": IMG, "prompt": "x", "effectId": "../etc"})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_input"
+
+
+# ---------------------------------------------------------------- Cloudflare
+from backend import cloudflare  # noqa: E402
+
+CF_ACC = "0123456789abcdef0123456789abcdef"
+
+
+def _enable_cf(monkeypatch):
+    monkeypatch.setattr(appmod, "CF_ACCOUNT_ID", CF_ACC)
+    monkeypatch.setattr(appmod, "CF_API_TOKEN", "cf-test-token")
+
+
+def test_cloudflare_is_tried_first(client, monkeypatch):
+    _enable_cf(monkeypatch)
+    calls = []
+    monkeypatch.setattr(cloudflare, "edit_image", lambda *a, **k: calls.append("cf") or (_png_bytes((1, 2, 3)), "image/png"))
+    monkeypatch.setattr(gemini, "edit_image", lambda *a, **k: calls.append("gemini") or (_png_bytes(), "image/png"))
+    r = client.post("/v1/images/edit", headers=AUTH, json={"imageUrl": IMG, "prompt": "add a hat", "effectId": "stk_hat"})
+    assert r.status_code == 200 and r.json()["processing"] == "ai"
+    assert calls == ["cf"]
+    assert client.get("/health").json()["providers"][0] == "cloudflare"
+
+
+def test_cloudflare_quota_falls_back_to_gemini(client, monkeypatch):
+    _enable_cf(monkeypatch)
+    calls = []
+
+    def cf_limited(*a, **k):
+        calls.append("cf")
+        raise gemini.ProviderError("provider_rate_limited", "daily allocation")
+    monkeypatch.setattr(cloudflare, "edit_image", cf_limited)
+    monkeypatch.setattr(gemini, "edit_image", lambda *a, **k: calls.append("gemini") or (_png_bytes(), "image/png"))
+    r = client.post("/v1/images/edit", headers=AUTH, json={"imageUrl": IMG, "prompt": "add a hat"})
+    assert r.status_code == 200 and calls[:2] == ["cf", "gemini"]
+
+
+def test_all_providers_exhausted_reports_429(client, monkeypatch):
+    _enable_cf(monkeypatch)
+
+    def limited(*a, **k):
+        raise gemini.ProviderError("provider_rate_limited", "quota")
+    monkeypatch.setattr(cloudflare, "edit_image", limited)
+    monkeypatch.setattr(gemini, "edit_image", limited)
+    r = client.post("/v1/images/edit", headers=AUTH, json={"imageUrl": IMG, "prompt": "add a hat"})
+    assert r.status_code == 429 and r.json()["error"]["code"] == "provider_rate_limited"
+
+
+def test_cloudflare_adapter_builds_multipart_and_decodes(monkeypatch):
+    import base64 as b64
+    seen = {}
+
+    class _Res:
+        headers = {"Content-Type": "application/json"}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n): return ('{"success":true,"result":{"image":"%s"}}' % b64.b64encode(_png_bytes()).decode()).encode()
+
+    class _Opener:
+        def open(self, req, timeout):
+            seen["url"], seen["body"], seen["ctype"] = req.full_url, req.data, req.headers["Content-type"]
+            seen["auth"] = req.headers["Authorization"]
+            return _Res()
+    monkeypatch.setattr(cloudflare, "_no_redirect_opener", lambda: _Opener())
+    out, mime = cloudflare.edit_image(CF_ACC, "tok", "@cf/black-forest-labs/flux-2-klein-4b",
+                                      (_jpeg_bytes(size=(1200, 1600)), "image/jpeg"), "add a hat")
+    assert Image.open(io.BytesIO(out)).format == "PNG"
+    assert seen["url"].endswith(f"/accounts/{CF_ACC}/ai/run/@cf/black-forest-labs/flux-2-klein-4b")
+    assert seen["auth"] == "Bearer tok" and seen["ctype"].startswith("multipart/form-data; boundary=")
+    assert b'name="input_image_0"; filename="input.jpg"' in seen["body"]
+    assert b'name="width"\r\n\r\n576' in seen["body"] and b'name="height"\r\n\r\n768' in seen["body"]
+
+
+def test_cloudflare_adapter_rejects_bad_account():
+    with pytest.raises(gemini.ProviderError):
+        cloudflare.edit_image("not-an-id", "tok", "@cf/x/y", (_jpeg_bytes(), "image/jpeg"), "p")
+
+
+def test_edit_chain_respects_deadline(monkeypatch):
+    """AI05: the provider chain stops within the whole-request budget instead of
+    trying every Gemini model for 90s each while the iPhone has already given up."""
+    import time as _t
+    import app as appmod
+    from backend import gemini
+    calls = []
+
+    def slow(*a, timeout=None, **k):
+        calls.append(timeout)
+        raise gemini.ProviderError("provider_unavailable", "slow")
+    monkeypatch.setattr(appmod, "EDIT_DEADLINE", 4)
+    monkeypatch.setattr(appmod, "_download", lambda url: (b"x", "image/png"))
+    monkeypatch.setattr(appmod, "providers", lambda: ["gemini"])
+    monkeypatch.setattr(appmod, "IMAGE_MODELS", ["m1", "m2", "m3", "m4"])
+    monkeypatch.setattr(gemini, "edit_image", lambda *a, timeout=None, **k: (_t.sleep(1.2), slow(timeout=timeout))[1])
+    t0 = _t.monotonic()
+    try:
+        appmod._do_edit("https://firebasestorage.googleapis.com/x.png", "glasses", None)
+    except appmod.ApiError as e:
+        assert e.code == "provider_unavailable"
+    assert _t.monotonic() - t0 < 4.5
+    assert all(t is None or t <= 4 for t in calls)
+    assert len(calls) < 4

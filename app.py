@@ -1,0 +1,591 @@
+"""Tduc Locket — AI effects, frames and Photobooth backend.
+
+A single FastAPI app (Render start: ``uvicorn app:app``). It implements the
+contract the Shadowrocket client scripts expect:
+
+* ``GET  /health``                  configuration status
+* ``POST /v1/images/edit``          {imageUrl, prompt}  -> Gemini edit
+* ``POST /v1/images/compose``       {presetId, imageUrl|imageUrls} -> Pillow frame/Photobooth
+* ``GET  /images/{name}``           short-lived generated image
+* ``GET  /v1/diagnostics/models``   (auth) list Gemini models the key can use
+
+Secrets come only from the environment. Generated images are random-named and
+expire. Source photos are never written to disk.
+"""
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import os
+import re
+import threading
+import time
+from collections import deque
+from io import BytesIO
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response, HTMLResponse, PlainTextResponse
+from PIL import Image, ImageOps
+from starlette.concurrency import run_in_threadpool
+
+from backend import cloudflare, filters, gemini, looks, net, studio
+from backend.composition import CompositionError, compose_images, validate_composition_request
+from backend.storage import FileImageStore, image_type
+
+MIB = 1024 * 1024
+MAX_PIXELS = 25_000_000
+
+# ----------------------------------------------------------------------- config
+def _int_env(name, default, lo, hi):
+    v = os.getenv(name, "")
+    if not v:
+        return default
+    try:
+        n = int(v)
+    except ValueError:
+        return default
+    return max(lo, min(hi, n))
+
+
+API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+IMAGE_MODELS = [m.strip() for m in os.getenv(
+    "GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image").split(",") if m.strip()]
+IMAGE_MODEL = ",".join(IMAGE_MODELS)
+CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID", "").strip().lower()
+CF_API_TOKEN = os.getenv("CF_API_TOKEN", "").strip()
+CF_IMAGE_MODEL = os.getenv("CF_IMAGE_MODEL", "@cf/black-forest-labs/flux-2-klein-4b").strip()
+CF_IMAGE_FIELD = os.getenv("CF_IMAGE_FIELD", "input_image_0").strip() or "input_image_0"
+ACCESS_TOKEN = os.getenv("APP_ACCESS_TOKEN", "").strip()
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").strip().rstrip("/")
+ALLOWED_HOSTS = tuple(h.strip().lower() for h in os.getenv(
+    "INPUT_IMAGE_HOSTS", ",".join(net.DEFAULT_HOSTS)).split(",") if h.strip()) or net.DEFAULT_HOSTS
+DATA_DIR = os.getenv("DATA_DIR", "/tmp/tduc-generated")
+IMAGE_TTL = _int_env("IMAGE_TTL_SECONDS", 900, 60, 86400)
+RATE_LIMIT = _int_env("RATE_LIMIT_PER_MINUTE", 6, 1, 120)
+MAX_CONCURRENT = _int_env("MAX_CONCURRENT", 2, 1, 8)
+MAX_BODY_BYTES = 32 * 1024
+MAX_IMAGE_BYTES = 10 * MIB
+PROVIDER_TIMEOUT = _int_env("PROVIDER_TIMEOUT_MS", 30000, 1000, 110000) / 1000
+# Whole-request budget for the AI provider chain. The iPhone client waits 55s,
+# so the backend must answer (success or a clear error) well before that.
+EDIT_DEADLINE = _int_env("EDIT_DEADLINE_MS", 40000, 5000, 110000) / 1000
+DOWNLOAD_TIMEOUT = _int_env("DOWNLOAD_TIMEOUT_MS", 8000, 1000, 15000) / 1000
+
+store = FileImageStore(DATA_DIR, IMAGE_TTL)
+_state_lock = threading.Lock()
+_times: deque[float] = deque()
+_in_flight = 0
+_last_cleanup = 0.0
+
+app = FastAPI(title="Tduc Locket Backend", docs_url=None, redoc_url=None)
+
+
+class ApiError(Exception):
+    def __init__(self, status, code, message):
+        self.status, self.code, self.message = status, code, message
+
+
+log = logging.getLogger("tduc")
+if not log.handlers:
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("TDUC %(message)s"))
+    log.addHandler(_h)
+    log.setLevel(logging.INFO)
+    log.propagate = False
+
+
+def _url_error(value, e):
+    """Log only the error code and the image host (never the URL, query or token)."""
+    try:
+        from urllib.parse import urlsplit
+        host = (urlsplit(value).hostname or "?") if isinstance(value, str) else type(value).__name__
+    except Exception:
+        host = "?"
+    log.info("image_url_rejected code=%s host=%s", e.code, host[:80])
+    return ApiError(502 if e.code == "image_download_failed" else 400, e.code, str(e))
+
+
+def _err(status, code, message, extra=None):
+    if status >= 400:
+        log.info("error status=%s code=%s", status, code)
+    body = {"error": {"code": code, "message": message}}
+    if extra:
+        body.update(extra)
+    return JSONResponse(body, status_code=status,
+                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
+def _origin(request: Request) -> str:
+    if PUBLIC_BASE_URL:
+        return PUBLIC_BASE_URL
+    proto = request.headers.get("x-forwarded-proto", request.url.scheme or "https").split(",")[0].strip()
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    host = host.split(",")[0].strip()
+    return f"{proto}://{host}"
+
+
+def _check_auth(request: Request):
+    if not ACCESS_TOKEN:
+        return
+    header = request.headers.get("authorization", "")
+    expected = "Bearer " + ACCESS_TOKEN
+    if not hmac.compare_digest(header, expected):
+        raise ApiError(401, "unauthorized", "A valid access token is required.")
+
+
+def _rate_gate():
+    global _in_flight
+    with _state_lock:
+        if _in_flight >= MAX_CONCURRENT:
+            raise ApiError(429, "backend_busy", "Another image is being processed. Try again shortly.")
+        now = time.time()
+        while _times and now - _times[0] >= 60:
+            _times.popleft()
+        if len(_times) >= RATE_LIMIT:
+            raise ApiError(429, "backend_rate_limited", "The per-minute request limit was reached.")
+        _times.append(now)
+        _in_flight += 1
+
+
+def _release():
+    global _in_flight
+    with _state_lock:
+        _in_flight = max(0, _in_flight - 1)
+
+
+def _maybe_cleanup():
+    global _last_cleanup
+    now = time.monotonic()
+    if now - _last_cleanup >= 60:
+        _last_cleanup = now
+        try:
+            store.cleanup()
+        except OSError:
+            pass
+
+
+def _normalize_png(raw: bytes) -> bytes:
+    """Decode provider/compose bytes, cap pixels, re-encode as clean PNG (no EXIF/GPS)."""
+    try:
+        with Image.open(BytesIO(raw)) as im:
+            if im.width * im.height > MAX_PIXELS or im.width < 1 or im.height < 1:
+                raise ValueError("pixel bound")
+            out = BytesIO()
+            ImageOps.exif_transpose(im).convert("RGBA").save(out, format="PNG")
+    except Exception:
+        raise ApiError(502, "invalid_generated_image", "The generated image was not valid.")
+    data = out.getvalue()
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ApiError(502, "invalid_generated_image", "The generated image is too large.")
+    return data
+
+
+async def _read_json(request: Request) -> dict:
+    ctype = request.headers.get("content-type", "")
+    if not re.match(r"application/json(?:\s*;|$)", ctype, re.I):
+        raise ApiError(415, "invalid_content_type", "Use application/json.")
+    raw = await request.body()
+    if len(raw) > MAX_BODY_BYTES:
+        raise ApiError(413, "request_too_large", "The request is too large.")
+    try:
+        body = json.loads(raw)
+    except Exception:
+        raise ApiError(400, "invalid_json", "The request body must be valid JSON.")
+    if not isinstance(body, dict):
+        raise ApiError(400, "invalid_input", "A JSON object is required.")
+    return body
+
+
+# ----------------------------------------------------------------------- routes
+@app.get("/health")
+async def health():
+    return JSONResponse({
+        "ok": True,
+        "service": "tduc-locket",
+        "configured": generative_available(),
+        "providers": providers(),
+        "localFilters": sorted(filters.LOCAL_FILTERS),
+        "compositionConfigured": True,
+        "model": IMAGE_MODEL if API_KEY else None,
+        "authRequired": bool(ACCESS_TOKEN),
+    }, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/", response_class=HTMLResponse)
+async def home():
+    return (
+        "<!doctype html><meta charset=utf-8><title>Tduc Locket Backend</title>"
+        "<style>body{font:16px system-ui;max-width:640px;margin:48px auto;padding:0 20px;"
+        "background:#faf7f0;color:#25241f}code{background:#efe9db;padding:2px 6px;border-radius:6px}</style>"
+        "<h1>Tduc Locket Backend</h1>"
+        "<p>AI effects, frames and Photobooth composition for the Tduc Locket module.</p>"
+        "<ul><li><code>GET /health</code></li><li><code>POST /v1/images/edit</code></li>"
+        "<li><code>POST /v1/images/compose</code></li><li><code>GET /images/{name}</code></li></ul>"
+        "<p>No photos or personal data are stored beyond short-lived generated results.</p>")
+
+
+@app.get("/images/{name}")
+async def get_image(name: str):
+    _maybe_cleanup()
+    result = store.read(name)
+    if result is None:
+        return _err(404, "image_not_found", "The image does not exist or has expired.")
+    data, mime = result
+    return Response(data, media_type=mime, headers={
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
+@app.get("/v1/diagnostics/models")
+async def diag_models(request: Request):
+    try:
+        _check_auth(request)
+        if not API_KEY:
+            raise ApiError(503, "not_configured", "GEMINI_API_KEY is not configured.")
+        models = await run_in_threadpool(gemini.list_models, API_KEY)
+    except ApiError as e:
+        return _err(e.status, e.code, e.message)
+    except gemini.ProviderError as e:
+        return _err(502, e.code, str(e))
+    image_models = [m for m in models if any("image" in n.lower() for n in [m["name"]] + m["methods"])
+                    or "image" in m["name"].lower()]
+    return JSONResponse({"configuredModel": IMAGE_MODEL, "count": len(models),
+                         "imageCapableGuess": [m["name"] for m in image_models],
+                         "models": models}, headers={"Cache-Control": "no-store"})
+
+
+EFFECT_ID_RE = re.compile(r"[a-z0-9_]{1,100}")
+
+
+@app.post("/v1/images/edit")
+async def images_edit(request: Request):
+    """AI/filter edit. ``effectId`` (optional) selects a free local filter when one
+    exists; otherwise the prompt goes to the generative provider chain."""
+    try:
+        _check_auth(request)
+        body = await _read_json(request)
+        image_url = body.get("imageUrl")
+        prompt = body.get("prompt")
+        effect_id = body.get("effectId")
+        if (not isinstance(image_url, str) or not image_url or len(image_url) > 4096
+                or not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16384):
+            raise ApiError(400, "invalid_input", "Provide imageUrl and a non-empty prompt (<=16384 chars).")
+        prompt = prompt.strip()[:4000]  # Locket's own templates can be long; providers get a bounded prompt
+        if effect_id is not None and (not isinstance(effect_id, str) or not EFFECT_ID_RE.fullmatch(effect_id)):
+            raise ApiError(400, "invalid_input", "effectId must be a lowercase identifier.")
+        local = effect_id in filters.LOCAL_FILTERS
+        if not local and not generative_available():
+            raise ApiError(503, "not_configured", "No generative provider is configured for this effect.")
+        _rate_gate()
+        try:
+            text = prompt.strip()
+            if not local and looks.is_custom(text, effect_id):
+                text = looks.wrap(text)  # user-typed "Tạo diện mạo" (AI02)
+            out, processing = await run_in_threadpool(_do_edit, image_url, text, effect_id if local else None)
+        finally:
+            _release()
+        filename = store.save(out, "image/png")
+        return JSONResponse({"outputUrl": f"{_origin(request)}/images/{filename}",
+                             "expiresInSeconds": IMAGE_TTL,
+                             "processing": processing,
+                             "effectId": effect_id},
+                            headers={"Cache-Control": "no-store"})
+    except ApiError as e:
+        return _err(e.status, e.code, e.message)
+    except Exception:
+        return _err(500, "internal_error", "The image request failed.")
+
+
+def providers() -> list[str]:
+    """Generative providers in the order they are tried (free first)."""
+    out = []
+    if CF_ACCOUNT_ID and CF_API_TOKEN and CF_IMAGE_MODEL:
+        out.append("cloudflare")
+    if API_KEY and IMAGE_MODELS:
+        out.append("gemini")
+    return out
+
+
+def generative_available() -> bool:
+    return bool(providers())
+
+
+def _download(image_url: str) -> tuple[bytes, str]:
+    try:
+        url = net.validate_input_url(image_url, ALLOWED_HOSTS, timeout=min(3, DOWNLOAD_TIMEOUT))
+        data, mime = net.download_image(url, max_bytes=MAX_IMAGE_BYTES, timeout=DOWNLOAD_TIMEOUT)
+    except net.DownloadError as e:
+        raise _url_error(image_url, e)
+    if image_type(data) != mime:
+        raise ApiError(415, "invalid_image", "The downloaded bytes are not a supported image.")
+    return data, mime
+
+
+def _budget(deadline: float) -> float:
+    """Per-attempt timeout: never past the whole-request deadline."""
+    return max(1.0, min(PROVIDER_TIMEOUT, deadline - time.monotonic()))
+
+
+def _do_edit(image_url: str, prompt: str, local_effect: str | None) -> tuple[bytes, str]:
+    deadline = time.monotonic() + EDIT_DEADLINE
+    data, mime = _download(image_url)
+    return _edit_bytes(data, mime, prompt, local_effect, deadline)
+
+
+def _edit_bytes(data: bytes, mime: str, prompt: str, local_effect: str | None,
+                deadline: float | None = None) -> tuple[bytes, str]:
+    """Apply a local filter or the AI provider chain to already-validated image bytes."""
+    deadline = deadline or time.monotonic() + EDIT_DEADLINE
+    if local_effect:
+        try:
+            return filters.apply(local_effect, data), "filter"
+        except filters.FilterError:
+            raise ApiError(415, "invalid_image", "The source photo could not be processed.")
+    # Free Cloudflare first, then each GEMINI_IMAGE_MODEL in order, moving on
+    # when one is out of quota or unavailable. A safety block is final.
+    attempts = []
+    if "cloudflare" in providers():
+        attempts.append(lambda: cloudflare.edit_image(
+            CF_ACCOUNT_ID, CF_API_TOKEN, CF_IMAGE_MODEL, (data, mime), prompt, image_field=CF_IMAGE_FIELD,
+            timeout=_budget(deadline), max_output_bytes=MAX_IMAGE_BYTES + 2 * MIB))
+    if "gemini" in providers():
+        for model in IMAGE_MODELS:
+            attempts.append(lambda model=model: gemini.edit_image(
+                API_KEY, model, (data, mime), prompt, timeout=_budget(deadline),
+                max_output_bytes=MAX_IMAGE_BYTES + 2 * MIB))
+    last = None
+    errors = []
+    for attempt in attempts:
+        if deadline - time.monotonic() < 3:
+            errors.append("provider_unavailable: time budget used up")
+            last = last or gemini.ProviderError("provider_unavailable", "AI providers did not answer in time.")
+            break
+        try:
+            raw, _ = attempt()
+            return _normalize_png(raw), "ai"
+        except gemini.ProviderError as e:
+            last = e
+            errors.append(str(e))
+            if e.code == "generation_blocked":
+                break
+    if last is not None and last.code != "generation_blocked" and len(errors) > 1:
+        last = gemini.ProviderError(last.code, " | ".join(errors)[:900])
+    status = {"provider_rate_limited": 429, "generation_blocked": 422}.get(last.code, 502)
+    raise ApiError(status, last.code, str(last))
+
+
+@app.post("/v1/images/compose")
+async def images_compose(request: Request):
+    try:
+        _check_auth(request)
+        body = await _read_json(request)
+        extra = set(body) - {"imageUrl", "imageUrls", "presetId"}
+        preset_id = body.get("presetId")
+        if (extra or not isinstance(preset_id, str) or not preset_id or len(preset_id) > 100
+                or ("imageUrl" in body) == ("imageUrls" in body)):
+            raise ApiError(400, "invalid_input", "Provide presetId and either imageUrl or imageUrls.")
+        source_urls = [body["imageUrl"]] if "imageUrl" in body else body["imageUrls"]
+        if (not isinstance(source_urls, list) or len(source_urls) not in (1, 2, 3, 4)
+                or any(not isinstance(u, str) or not u or len(u) > 4096 for u in source_urls)):
+            raise ApiError(400, "invalid_input", "Provide one source photo, or one photo per slot (2, 3 or 4).")
+        try:
+            validate_composition_request(preset_id, len(source_urls))
+        except CompositionError as e:
+            raise ApiError(e.status, e.code if e.code in _COMPOSE_CODES else "invalid_composition", e.message)
+        _rate_gate()
+        try:
+            out, meta = await run_in_threadpool(_do_compose, source_urls, preset_id)
+        finally:
+            _release()
+        filename = store.save(out, "image/png")
+        return JSONResponse({"outputUrl": f"{_origin(request)}/images/{filename}",
+                             "expiresInSeconds": IMAGE_TTL,
+                             "sourceImageCount": meta["sourceImageCount"],
+                             "slotCount": meta["slotCount"]},
+                            headers={"Cache-Control": "no-store"})
+    except ApiError as e:
+        return _err(e.status, e.code, e.message)
+    except Exception:
+        return _err(500, "internal_error", "The composition request failed.")
+
+
+_COMPOSE_CODES = {"unknown_preset", "invalid_source_count", "composition_unavailable", "invalid_image"}
+
+
+def _do_compose(source_urls, preset_id):
+    images = []
+    for u in source_urls:
+        try:
+            url = net.validate_input_url(u, ALLOWED_HOSTS, timeout=min(3, DOWNLOAD_TIMEOUT))
+            data, mime = net.download_image(url, max_bytes=MAX_IMAGE_BYTES, timeout=DOWNLOAD_TIMEOUT)
+        except net.DownloadError as e:
+            raise _url_error(u, e)
+        if image_type(data) != mime:
+            raise ApiError(415, "invalid_image", "A source image is not a supported format.")
+        images.append((data, mime))
+    return _compose_bytes(images, preset_id)
+
+
+def _compose_bytes(images, preset_id):
+    """Compose already-validated (bytes, mime) sources into a preset."""
+    try:
+        generated, mime, meta = compose_images(images, preset_id)
+    except CompositionError as e:
+        code = e.code if e.code in _COMPOSE_CODES else "invalid_composition"
+        raise ApiError(e.status, code, e.message)
+    if mime != "image/png":
+        raise ApiError(502, "invalid_generated_image", "Composer returned an unexpected format.")
+    return _normalize_png(generated), meta
+
+
+# ----------------------------------------------------------------- Tduc Studio
+# Admin-only. Disabled unless STUDIO_ADMIN_TOKEN (>= 16 chars) is set on Render.
+STUDIO_TOKEN = os.getenv("STUDIO_ADMIN_TOKEN", "")
+STUDIO_MAX_BODY = 24 * MIB
+STUDIO_PAGE = Path(__file__).resolve().parent / "static" / "studio.html"
+_studio_fails: deque = deque()
+STUDIO_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": ("default-src 'self'; img-src 'self' data: blob: https://raw.githubusercontent.com; "
+                                "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+                                "connect-src 'self'; frame-ancestors 'none'"),
+}
+
+
+def _studio_auth(request: Request):
+    if len(STUDIO_TOKEN) < 16:
+        raise ApiError(503, "studio_disabled", "Set STUDIO_ADMIN_TOKEN (16+ characters) on the server to enable the Studio.")
+    now = time.time()
+    with _state_lock:
+        while _studio_fails and now - _studio_fails[0] > 600:
+            _studio_fails.popleft()
+        if len(_studio_fails) >= 10:
+            raise ApiError(429, "studio_locked", "Too many wrong passwords. Try again in 10 minutes.")
+    if not hmac.compare_digest(request.headers.get("authorization", ""), "Bearer " + STUDIO_TOKEN):
+        with _state_lock:
+            _studio_fails.append(now)
+        raise ApiError(401, "unauthorized", "Wrong Studio password.")
+
+
+async def _studio_json(request: Request) -> dict:
+    if not re.match(r"application/json(?:\s*;|$)", request.headers.get("content-type", ""), re.I):
+        raise ApiError(415, "invalid_content_type", "Use application/json.")
+    raw = await request.body()
+    if len(raw) > STUDIO_MAX_BODY:
+        raise ApiError(413, "request_too_large", "The request is too large.")
+    try:
+        body = json.loads(raw)
+    except Exception:
+        raise ApiError(400, "invalid_json", "The request body must be valid JSON.")
+    if not isinstance(body, dict):
+        raise ApiError(400, "invalid_input", "A JSON object is required.")
+    return body
+
+
+def _studio_err(e):
+    return JSONResponse({"error": {"code": e.code, "message": e.message}}, status_code=e.status, headers=STUDIO_HEADERS)
+
+
+@app.get("/studio", response_class=HTMLResponse)
+async def studio_page():
+    return HTMLResponse(STUDIO_PAGE.read_text(encoding="utf-8"), headers=STUDIO_HEADERS)
+
+
+@app.get("/studio/api/{what}")
+async def studio_get(what: str, request: Request):
+    try:
+        _studio_auth(request)
+        if what == "overview":
+            data = {**studio.overview(), "providers": providers(), "localFilters": len(filters.LOCAL_FILTERS)}
+        elif what == "presets":
+            data = studio.presets_list()
+        elif what == "filters":
+            data = studio.filters_list(set(filters.LOCAL_FILTERS))
+        else:
+            raise ApiError(404, "not_found", "Unknown Studio resource.")
+        return JSONResponse(data, headers=STUDIO_HEADERS)
+    except ApiError as e:
+        return _studio_err(e)
+
+
+def _catalog_prompt(effect_id: str) -> str | None:
+    try:
+        for f in json.loads(studio.CATALOG.read_text(encoding="utf-8"))["filters"]:
+            if f["id"] == effect_id and isinstance(f.get("prompt"), str):
+                return f["prompt"]
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+def _studio_test(body: dict) -> bytes:
+    mode = body.get("mode")
+    raw = body.get("images")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 4:
+        raise ApiError(400, "invalid_input", "Send 1 to 4 test photos.")
+    images = []
+    for item in raw:
+        try:
+            data, mime = studio.decode_image(item, MAX_IMAGE_BYTES)
+        except studio.StudioError as e:
+            raise ApiError(e.status, e.code, e.message)
+        if image_type(data) != mime:
+            raise ApiError(415, "invalid_image", "A test photo is not a supported image.")
+        images.append((data, mime))
+    if mode == "compose":
+        out, _meta = _compose_bytes(images, str(body.get("presetId", ""))[:100])
+        return out
+    if len(images) != 1:
+        raise ApiError(400, "invalid_input", "Filters take exactly one photo.")
+    effect = body.get("effectId")
+    if effect is not None and (not isinstance(effect, str) or not EFFECT_ID_RE.fullmatch(effect)):
+        raise ApiError(400, "invalid_input", "effectId must be a lowercase identifier.")
+    if effect in filters.LOCAL_FILTERS:
+        return _edit_bytes(images[0][0], images[0][1], "", effect)[0]
+    prompt = body.get("prompt") if isinstance(body.get("prompt"), str) and body["prompt"].strip() else None
+    prompt = prompt or (effect and _catalog_prompt(effect))
+    if not prompt or len(prompt) > 4096:
+        raise ApiError(400, "invalid_input", "Choose an effect or type a prompt.")
+    if not generative_available():
+        raise ApiError(503, "not_configured", "No generative provider is configured.")
+    if looks.is_custom(prompt, effect):
+        prompt = looks.wrap(prompt)
+    return _edit_bytes(images[0][0], images[0][1], prompt.strip(), None)[0]
+
+
+@app.post("/studio/api/test")
+async def studio_test(request: Request):
+    try:
+        _studio_auth(request)
+        body = await _studio_json(request)
+        _rate_gate()
+        try:
+            out = await run_in_threadpool(_studio_test, body)
+        finally:
+            _release()
+        return Response(out, media_type="image/png", headers=STUDIO_HEADERS)  # never stored
+    except ApiError as e:
+        return _studio_err(e)
+    except Exception:
+        return _studio_err(ApiError(500, "internal_error", "The Studio test failed."))
+
+
+@app.post("/studio/api/draft")
+async def studio_draft(request: Request):
+    try:
+        _studio_auth(request)
+        body = await _studio_json(request)
+        existing = {p["id"] for p in studio.presets_list()}
+        try:
+            report = await run_in_threadpool(studio.validate_draft, body, existing)
+        except studio.StudioError as e:
+            raise ApiError(e.status, e.code, e.message)
+        return JSONResponse(report, headers=STUDIO_HEADERS)
+    except ApiError as e:
+        return _studio_err(e)
+    except Exception:
+        return _studio_err(ApiError(500, "internal_error", "The draft check failed."))
