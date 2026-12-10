@@ -75,7 +75,8 @@
             '<div class="card"><b>Danh mục:</b> ' +
             (catalogOk ? "Đã chạy cấu hình r13 (tổng mục / số frame Tduc): " + escapeHtml(catalogVersion) + ""
                        : "Chưa ghi nhận. Cập nhật module rồi đóng/mở lại Locket.") + '</div>' +
-            '<div class="card"><b>Lần xử lý gần nhất:</b><br>' + diagnosticText() + '</div>' +
+            '<div class="card"><b>Lần xử lý gần nhất:</b><br>' + diagnosticText() +
+            (read("LOCKET_AI_REQ_SHAPE") ? '<br><small>Request Locket: <code>' + escapeHtml(read("LOCKET_AI_REQ_SHAPE")) + '</code></small>' : '') + '</div>' +
             '<div class="card"><b>Tài khoản Locket (khung Ngoại lệ):</b><br>' +
             (read("tduc_username") ? "@" + escapeHtml(read("tduc_username")) : "Chưa nhận ra username. Mở Locket, vào trang cá nhân rồi quay lại.") +
             '<br><small>Chẩn đoán: <code>' + escapeHtml(read("tduc_user_diag") || "chưa có") + '</code> · username chỉ lưu trên máy này.</small></div>' +

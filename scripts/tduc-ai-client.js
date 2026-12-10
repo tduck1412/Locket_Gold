@@ -995,15 +995,20 @@
     }
 
     function nativeResponse(outputUrl) {
-        var urls = { outputUrl: outputUrl, output_url: outputUrl, url: outputUrl, imageUrl: outputUrl, image_url: outputUrl };
+        var urls = {
+            outputUrl: outputUrl, output_url: outputUrl, outputURL: outputUrl,
+            url: outputUrl,
+            imageUrl: outputUrl, image_url: outputUrl, imageURL: outputUrl,
+            filteredImageUrl: outputUrl, filtered_image_url: outputUrl, filteredImageURL: outputUrl,
+            generatedImageUrl: outputUrl, generated_image_url: outputUrl,
+            downloadUrl: outputUrl, download_url: outputUrl, downloadURL: outputUrl
+        };
+        var res = Object.assign({ status: 200, success: true, data: urls }, urls);
         return {
             response: {
                 status: 200,
                 headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
-                body: JSON.stringify({ result: {
-                    outputUrl: outputUrl, output_url: outputUrl, url: outputUrl,
-                    imageUrl: outputUrl, image_url: outputUrl, status: 200, data: urls
-                } })
+                body: JSON.stringify(Object.assign({ result: res }, res))
             }
         };
     }
@@ -1027,6 +1032,13 @@
         var body;
         try { body = JSON.parse($request.body); } catch (invalidJson) { return pass("input", "invalid_json"); }
         if (!record(body)) return pass("input", "invalid_json");
+        try {
+            // Log only endpoint path and JSON key names (never values, URLs or tokens) for diagnosis.
+            var rk = Object.keys(body).slice(0, 12).join(",");
+            var dk = record(body.data) ? Object.keys(body.data).slice(0, 12).join(",") : "";
+            var rhost = String($request.url || "").replace(/^https?:\/\//i, "").split("?")[0].slice(0, 80);
+            $persistentStore.write(rhost + " | keys=[" + rk + "]" + (dk ? " data=[" + dk + "]" : ""), "LOCKET_AI_REQ_SHAPE");
+        } catch (ignoredShape) {}
         var inputs = readInputs(body);
         if (inputs.code) return pass("input", inputs.code);
         var selected = readPrompt(body);
