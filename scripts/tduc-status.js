@@ -17,8 +17,33 @@
         try { return String($persistentStore.read(key) || ""); } catch (e) { return ""; }
     }
 
+    function write(key, val) {
+        try { $persistentStore.write(val, key); } catch (e) {}
+    }
+
+    function handleAction(url) {
+        var m = /[?&]action=([a-z_]+)/.exec(String(url || ""));
+        var act = m ? m[1] : "";
+        if (act === "probe") write("LOCKET_AI_MODE", "probe");
+        else if (act === "normal") write("LOCKET_AI_MODE", "");
+        else if (act === "clear") {
+            write("LOCKET_AI_LOGS", "[]");
+            write("LOCKET_AI_LAST_REAL_RESP", "");
+            write("LOCKET_AI_MODE", "");
+        }
+        return act;
+    }
+
+    function logsHtml() {
+        var arr = [];
+        try { arr = JSON.parse(read("LOCKET_AI_LOGS") || "[]"); } catch (e) { arr = []; }
+        if (!Array.isArray(arr) || !arr.length) return "Chưa có log chi tiết.";
+        return escapeHtml(arr.join("\n\n"));
+    }
+
     function diagnosticText() {
         var messages = {
+            probe_passthrough: "Đã cho 1 yêu cầu đi thẳng tới server gốc Locket để bắt cấu trúc Response thật.",
             received: "Đã nhận yêu cầu tạo ảnh từ Locket.",
             unsupported_method: "Yêu cầu ảnh chưa đúng phương thức hỗ trợ.",
             invalid_body: "Chưa đọc được nội dung yêu cầu ảnh.",
@@ -61,16 +86,34 @@
         return "Chưa ghi nhận yêu cầu tạo ảnh. Mở Locket và chọn một hiệu ứng để thử.";
     }
 
-    function page() {
+    function page(act) {
         var catalogVersion = read("LOCKET_AI_CATALOG_VERSION");
         var catalogOk = /^r13:\d+:\d+$/.test(catalogVersion);
+        var mode = read("LOCKET_AI_MODE");
+        var realResp = read("LOCKET_AI_LAST_REAL_RESP");
         var html = '<!doctype html><html lang="vi"><meta charset="utf-8">' +
             '<meta name="viewport" content="width=device-width,initial-scale=1">' +
             '<title>Tduc Locket</title><style>body{font:16px system-ui;margin:0;background:#faf7f0;color:#25241f}' +
             'main{max-width:560px;margin:36px auto;padding:22px}h1{font-size:26px}' +
             '.card{padding:14px;border-radius:12px;background:#ede8da;margin:12px 0;line-height:1.5}' +
+            '.warn{background:#fce8b2;border:1px solid #d9a441}' +
+            '.btns{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}' +
+            'a.btn{display:inline-block;padding:8px 12px;border-radius:8px;background:#25241f;color:#faf7f0;text-decoration:none;font-size:14px;font-weight:600}' +
+            'a.btn.alt{background:#d8cfb8;color:#25241f}' +
+            'pre{background:#1e1d19;color:#f3eee2;padding:12px;border-radius:8px;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-all;overflow:auto;max-height:420px}' +
             'code{background:#e0d8c4;padding:2px 6px;border-radius:6px;word-break:break-all}</style>' +
-            '<main><h1>Tduc Locket 💛</h1>' +
+            '<main><h1>Tduc Locket 💛 <small style="font-size:14px;font-weight:400">r32 Log Reader</small></h1>' +
+            (mode === "probe"
+                ? '<div class="card warn"><b>🔍 ĐANG BẬT BẮT LOG GỐC (1 LẦN):</b><br>Mở Locket → bấm chọn <b>1 filter gốc của Locket</b> (vd: <i>Ngậm Hoa Hồng, Disco, Cutesy, Practical Magic 2</i>) → đợi báo kết quả rồi quay lại đây bấm <b>Tải lại log</b>. <a href="http://tduc-locket.invalid/?action=normal">Huỷ</a></div>'
+                : '') +
+            '<div class="card"><b>Công cụ đọc Log trực tiếp:</b>' +
+            '<div class="btns">' +
+            '<a class="btn" href="http://tduc-locket.invalid/?action=probe">🔍 Bắt Response gốc Locket (1 lần)</a>' +
+            '<a class="btn alt" href="http://tduc-locket.invalid/">🔄 Tải lại log</a>' +
+            '<a class="btn alt" href="http://tduc-locket.invalid/?action=clear">🗑️ Xoá log</a>' +
+            '</div>' +
+            (realResp ? '<b>Response thật từ server Locket gần nhất:</b><pre>' + escapeHtml(realResp) + '</pre>' : '') +
+            '<b>Nhật ký chi tiết (mới nhất ở trên — có thể bôi đen copy):</b><pre>' + logsHtml() + '</pre></div>' +
             '<div class="card"><b>Backend:</b><br><code>' + escapeHtml(BACKEND) + '</code></div>' +
             '<div class="card"><b>Danh mục:</b> ' +
             (catalogOk ? "Đã chạy cấu hình r13 (tổng mục / số frame Tduc): " + escapeHtml(catalogVersion) + ""
@@ -80,8 +123,6 @@
             '<div class="card"><b>Tài khoản Locket (khung Ngoại lệ):</b><br>' +
             (read("tduc_username") ? "@" + escapeHtml(read("tduc_username")) : "Chưa nhận ra username. Mở Locket, vào trang cá nhân rồi quay lại.") +
             '<br><small>Chẩn đoán: <code>' + escapeHtml(read("tduc_user_diag") || "chưa có") + '</code> · username chỉ lưu trên máy này.</small></div>' +
-            '<div class="card">Không cần nhập gì. Backend và app token đã tích hợp sẵn. ' +
-            'Trang này chỉ hiển thị trạng thái, không lưu khóa, token hay ảnh.</div>' +
             '</main></html>';
         return { response: { status: 200, headers: {
             "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
@@ -93,7 +134,8 @@
     try {
         if (typeof $response !== "undefined" || typeof $request === "undefined" || !$request) return $done({});
         if (!/^http:\/\/tduc-locket\.invalid(?::80)?(\/[^?#]*)?(?:\?[^#]*)?$/.test(String($request.url || ""))) return $done({});
-        return $done(page());
+        var act = handleAction($request.url);
+        return $done(page(act));
     } catch (e) {
         return $done({ response: { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" },
             body: "<h1>Tduc Locket</h1><p>Status unavailable.</p>" } });

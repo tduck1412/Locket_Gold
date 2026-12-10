@@ -1,4 +1,4 @@
-#!name=Tduc Locket 2026.12.10-r31
+#!name=Tduc Locket 2026.12.10-r32
 #!desc=Tduc Locket Gold + Video 60s + âm thanh + AI Filters + Photobooth. Dùng repo và backend riêng của TducStore (Gemini). Luồng chụp trên iPhone cần kiểm thử thực tế.
 #!author=Tduc
 #!homepage=https://github.com/tduck1412/Locket_Gold
@@ -32,26 +32,29 @@ FINAL,DIRECT
 
 [Script]
 # 1) Firebase Remote Config: drop conditional cache headers on the request.
-tduc_fb_header = type=http-request,pattern=^https:\/\/firebaseremoteconfig\.googleapis\.com\/v1\/projects\/locket-4252a\/.+,script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-firebase-header.js?v=tduc-20261210-31,timeout=10
+tduc_fb_header = type=http-request,pattern=^https:\/\/firebaseremoteconfig\.googleapis\.com\/v1\/projects\/locket-4252a\/.+,script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-firebase-header.js?v=tduc-20261210-32,timeout=10
 
 # 2) RevenueCat: clear ETag on the request.
-tduc_rc_header = type=http-request,pattern=^https?:\/\/api\.revenuecat\.com\/.+\/(receipts|subscribers),script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-rc-header.js?v=tduc-20261210-31,timeout=30
+tduc_rc_header = type=http-request,pattern=^https?:\/\/api\.revenuecat\.com\/.+\/(receipts|subscribers),script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-rc-header.js?v=tduc-20261210-32,timeout=30
 
 # 3) RevenueCat: grant Locket Gold entitlement in the receipts/subscribers response.
-tduc_rc = type=http-response,pattern=^https?:\/\/api\.revenuecat\.com\/.+\/(receipts$|subscribers\/[^/]+$),script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-rc.js?v=tduc-20261210-31,requires-body=true,max-size=-1,timeout=60
+tduc_rc = type=http-response,pattern=^https?:\/\/api\.revenuecat\.com\/.+\/(receipts$|subscribers\/[^/]+$),script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-rc.js?v=tduc-20261210-32,requires-body=true,max-size=-1,timeout=60
 
 # 4) Firebase Remote Config: inject Gold gates, 60s video + audio, filter catalog and captions.
-tduc_config = type=http-response,pattern=^https:\/\/firebaseremoteconfig\.googleapis\.com\/v1\/projects\/locket-4252a\/.+,script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-config.js?v=tduc-20261210-31,requires-body=true,max-size=-1,timeout=60
+tduc_config = type=http-response,pattern=^https:\/\/firebaseremoteconfig\.googleapis\.com\/v1\/projects\/locket-4252a\/.+,script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-config.js?v=tduc-20261210-32,requires-body=true,max-size=-1,timeout=60
 
 # 5) On-device status page: open http://tduc-locket.invalid/ in a browser.
-tduc_status = type=http-request,pattern=^http:\/\/tduc-locket\.invalid(?:\/|$),script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-status.js?v=tduc-20261210-31,requires-body=false,max-size=8192,timeout=10
+tduc_status = type=http-request,pattern=^http:\/\/tduc-locket\.invalid(?:\/|$),script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-status.js?v=tduc-20261210-32,requires-body=false,max-size=8192,timeout=10
 
 # 6) AI Filters + Photobooth: intercept generateFilteredImage and call the Tduc backend.
 #    Backend URL and app token are baked into the client; nothing to configure on device.
-tduc_ai = type=http-request,pattern=^https?:\/\/(?:us-central1-locket-4252a\.cloudfunctions\.net|api\.locketcamera\.com)\/generateFilteredImage\/?(?:\?[^#]*)?$,script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-ai-client.js?v=tduc-20261210-31,requires-body=true,max-size=-1,timeout=60
+tduc_ai = type=http-request,pattern=^https?:\/\/(?:us-central1-locket-4252a\.cloudfunctions\.net|api\.locketcamera\.com)\/generateFilteredImage\/?(?:\?[^#]*)?$,script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-ai-client.js?v=tduc-20261210-32,requires-body=true,max-size=-1,timeout=60
+
+# 6b) Real server response logger for generateFilteredImage (runs when Probe passes a request through).
+tduc_ai_resp = type=http-response,pattern=^https?:\/\/(?:us-central1-locket-4252a\.cloudfunctions\.net|api\.locketcamera\.com)\/generateFilteredImage\/?(?:\?[^#]*)?$,script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-ai-resp.js?v=tduc-20261210-32,requires-body=true,max-size=5242880,timeout=20
 
 # 7) "Ngoại lệ" frame: remember this phone's own Locket username (read-only, stays on the phone).
-tduc_user = type=http-response,pattern=^https?:\/\/(?:api\.locketcamera\.com|us-central1-locket-4252a\.cloudfunctions\.net)\/[A-Za-z0-9_]*[Uu]ser[A-Za-z0-9_]*\/?(?:\?[^#]*)?$,script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-user.js?v=tduc-20261210-31,requires-body=true,max-size=2097152,timeout=10
+tduc_user = type=http-response,pattern=^https?:\/\/(?:api\.locketcamera\.com|us-central1-locket-4252a\.cloudfunctions\.net)\/[A-Za-z0-9_]*[Uu]ser[A-Za-z0-9_]*\/?(?:\?[^#]*)?$,script-path=https://raw.githubusercontent.com/tduck1412/Locket_Gold/main/scripts/tduc-user.js?v=tduc-20261210-32,requires-body=true,max-size=2097152,timeout=10
 
 [Host]
 tduc-locket.invalid = 198.18.0.1

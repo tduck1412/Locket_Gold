@@ -193,3 +193,39 @@ test("Identical repeat request reuses the result instead of spending AI quota ag
   const third = run({ imageUrl: PHOTO, filterId: "stk_rose_flower" }, { store });
   assert.ok(third.posted, "a different effect is a new request");
 });
+
+test("Probe mode passes 1 request through to Locket real server and resp logger records schema safely", () => {
+  const store = { LOCKET_AI_MODE: "probe" };
+  const first = run({ data: { image_url: PHOTO, filter_id: "stk_rose_flower", filter_type: "normal", prompt: "rose" } }, { store });
+  assert.equal(first.posted, null, "probe mode must not call custom backend");
+  assert.ok(first.doneValue && !first.doneValue.response && Object.keys(first.doneValue).length === 0, "probe mode passes request through untouched");
+  assert.equal(store.LOCKET_AI_MODE, "", "probe mode is one-shot");
+
+  // Simulate Locket real server response captured by tduc-ai-resp.js
+  const respSrc = readFileSync(new URL("../../scripts/tduc-ai-resp.js", import.meta.url), "utf8");
+  let respDone = null;
+  vm.runInNewContext(respSrc, {
+    $response: {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ result: { data: { some_new_field: "https://storage.googleapis.com/b/out.jpg?token=secret123", access_token: "secretJWT" } } }),
+    },
+    $persistentStore: { read: (k) => store[k] || "", write: (v, k) => { store[k] = v; return true; } },
+    $done: (v) => { respDone = v; },
+  });
+  assert.ok(respDone && Object.keys(respDone).length === 0);
+  assert.ok(store.LOCKET_AI_LAST_REAL_RESP.includes("some_new_field"));
+  assert.ok(!store.LOCKET_AI_LAST_REAL_RESP.includes("secret123"), "query token redacted");
+  assert.ok(!store.LOCKET_AI_LAST_REAL_RESP.includes("secretJWT"), "token field redacted");
+
+  // Verify status page ?action=probe arms probe and renders logs
+  const statusSrc = readFileSync(new URL("../../scripts/tduc-status.js", import.meta.url), "utf8");
+  let pageDone = null;
+  vm.runInNewContext(statusSrc, {
+    $request: { url: "http://tduc-locket.invalid/?action=probe" },
+    $persistentStore: { read: (k) => store[k] || "", write: (v, k) => { store[k] = v; return true; } },
+    $done: (v) => { pageDone = v; },
+  });
+  assert.equal(store.LOCKET_AI_MODE, "probe");
+  assert.ok(pageDone.response.body.includes("some_new_field"));
+});

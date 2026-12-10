@@ -836,6 +836,45 @@
         $done(value || {});
     }
 
+    function appendLog(line) {
+        try {
+            if (typeof $persistentStore !== "undefined" && typeof $persistentStore.write === "function") {
+                var arr = [];
+                try { arr = JSON.parse($persistentStore.read("LOCKET_AI_LOGS") || "[]"); } catch (e) { arr = []; }
+                if (!Array.isArray(arr)) arr = [];
+                arr.unshift(new Date().toISOString().slice(11, 23) + " " + line);
+                if (arr.length > 15) arr = arr.slice(0, 15);
+                $persistentStore.write(JSON.stringify(arr), "LOCKET_AI_LOGS");
+            }
+        } catch (ignoredLog) {}
+    }
+
+    function summarizeReq(body, url) {
+        function valInfo(k, v) {
+            if (v === null) return "null";
+            if (Array.isArray(v)) return "Array(" + v.length + ")";
+            if (typeof v === "object") return "{" + Object.keys(v).slice(0, 10).join(",") + "}";
+            if (typeof v === "string") {
+                if (/token|auth|secret|key/i.test(k)) return "<redacted>";
+                if (/^https?:\/\//i.test(v)) {
+                    var m = /^(https?:\/\/[^\/?#]+)(\/[^?#]*)?/.exec(v);
+                    var p = (m && m[2]) || "";
+                    return "<url " + (m ? m[1] : "") + (p.length > 20 ? "/..." + p.slice(-18) : p) + ">";
+                }
+                return v.length > 48 ? JSON.stringify(v.slice(0, 40) + "...") + "(len=" + v.length + ")" : JSON.stringify(v);
+            }
+            return String(v);
+        }
+        var host = String(url || "").replace(/^https?:\/\//i, "").split("?")[0].slice(0, 80);
+        var parts = [];
+        var src = record(body.data) ? body.data : body;
+        var ks = Object.keys(src);
+        for (var i = 0; i < Math.min(ks.length, 12); i++) {
+            parts.push(ks[i] + "=" + valInfo(ks[i], src[ks[i]]));
+        }
+        return host + " top=[" + Object.keys(body).slice(0, 10).join(",") + "] fields={" + parts.join(", ") + "}";
+    }
+
     function diagnostic(stage, code) {
         // Only fixed codes and time are persisted. Never store request or configuration data.
         try {
@@ -1030,7 +1069,7 @@
         if (!endpoint) return pass("configuration", "endpoint_invalid");
 
         var body;
-        try { body = JSON.parse($request.body); } catch (invalidJson) { return pass("input", "invalid_json"); }
+        try { body = JSON.parse($request.body); } catch (invalidJson) { appendLog("[REQ-ERR] invalid_json len=" + $request.body.length); return pass("input", "invalid_json"); }
         if (!record(body)) return pass("input", "invalid_json");
         try {
             // Log only endpoint path and JSON key names (never values, URLs or tokens) for diagnosis.
@@ -1038,7 +1077,19 @@
             var dk = record(body.data) ? Object.keys(body.data).slice(0, 12).join(",") : "";
             var rhost = String($request.url || "").replace(/^https?:\/\//i, "").split("?")[0].slice(0, 80);
             $persistentStore.write(rhost + " | keys=[" + rk + "]" + (dk ? " data=[" + dk + "]" : ""), "LOCKET_AI_REQ_SHAPE");
+            var hkeys = Object.keys($request.headers || {}).slice(0, 15).join(",");
+            appendLog("[REQ] " + summarizeReq(body, $request.url) + "\n  reqHeaders=[" + hkeys + "]");
         } catch (ignoredShape) {}
+
+        // One-shot Probe mode: let 1 request reach Locket's real server so tduc-ai-resp.js captures its real response schema.
+        var mode = "";
+        try { mode = String($persistentStore.read("LOCKET_AI_MODE") || ""); } catch (ignoredMode) {}
+        if (mode === "probe") {
+            try { $persistentStore.write("", "LOCKET_AI_MODE"); } catch (ignoredReset) {}
+            appendLog("[PROBE] Đi thẳng tới server gốc Locket (không mock) để bắt cấu trúc Response thật.");
+            diagnostic("request", "probe_passthrough");
+            return finish({});
+        }
         var inputs = readInputs(body);
         if (inputs.code) return pass("input", inputs.code);
         var selected = readPrompt(body);
@@ -1106,8 +1157,10 @@
 
         // HTTP client timeout is in seconds. The backend answers within ~40s; the
         // local guard stays just below the module's 60 seconds.
-        watchdog = setTimeout(function () { pass("backend", "timeout"); }, 57000);
+        var tStart = Date.now();
+        watchdog = setTimeout(function () { appendLog("[BACKEND-ERR] timeout 57s"); pass("backend", "timeout"); }, 57000);
         diagnostic("backend", "started");
+        appendLog("[BACKEND-REQ] " + (composing ? "compose preset=" + selected.presetId + " imgs=" + inputs.urls.length : "edit effect=" + (selected.effectId || "custom")));
         $httpClient.post({
             url: endpoint.origin + (composing ? "/v1/images/compose" : "/v1/images/edit"),
             headers: { "Authorization": "Bearer " + token, "Content-Type": "application/json" },
@@ -1118,8 +1171,10 @@
         }, function (error, response, data) {
             if (finished) return;
             try {
-                if (error) return pass("backend", "transport_error");
-                if (!response || Number(response.status || response.statusCode) !== 200) {
+                var elapsed = Date.now() - tStart;
+                if (error) { appendLog("[BACKEND-ERR] transport_error (" + elapsed + "ms): " + String(error).slice(0, 80)); return pass("backend", "transport_error"); }
+                var st = response ? Number(response.status || response.statusCode) : 0;
+                if (!response || st !== 200) {
                     // Record an allowlisted backend error code only; never persist response bodies, keys or image URLs.
                     var detailCode = "http_error";
                     try {
@@ -1128,6 +1183,7 @@
                         var safeCodes = ["image_dns_failed","unsafe_image_host","unsafe_image_url","image_download_failed","unsupported_image","invalid_image","provider_unavailable","provider_rate_limited","generation_blocked","provider_rejected_request","invalid_provider_response","invalid_generated_image","not_configured","unauthorized","invalid_content_type","invalid_request","request_too_large","invalid_json","invalid_input","backend_busy","backend_rate_limited","internal_error","not_found","invalid_composition","unsupported_composition"];
                         if (typeof errorCode === "string" && safeCodes.indexOf(errorCode) !== -1) detailCode = "server_" + errorCode;
                     } catch (ignoredErrorResponse) {}
+                    appendLog("[BACKEND-ERR] HTTP " + st + " code=" + detailCode + " (" + elapsed + "ms)");
                     return pass("backend", detailCode);
                 }
                 if (typeof data !== "string" || data.length > 65536) return pass("backend", "invalid_response");
@@ -1148,7 +1204,9 @@
                     diagnostic("result", result.sourceImageCount === 1 && result.slotCount > 1 ? "composition_single_source" : "composition_success");
                 } else diagnostic("result", result.processing === "filter" ? "filter_success" : "success");
                 try { $persistentStore.write(JSON.stringify({ k: fingerprint, u: outputUrl, t: Date.now(), s: boothShot, p: selected.presetId || null }), "tduc_ai_last"); } catch (ignoredWrite) {}
-                return finish(nativeResponse(outputUrl));
+                var mock = nativeResponse(outputUrl);
+                appendLog("[MOCK-DONE] HTTP 200 (" + elapsed + "ms) out=" + output.path + " mockBytes=" + mock.response.body.length);
+                return finish(mock);
             } catch (error) {
                 return pass("backend", "invalid_response");
             }
