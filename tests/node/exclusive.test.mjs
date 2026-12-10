@@ -60,13 +60,14 @@ function client(username) {
   const env = {
     $request: { url: "https://api.locketcamera.com/generateFilteredImage", method: "POST",
       body: JSON.stringify({ imageUrl: "https://firebasestorage.googleapis.com/v0/b/x/o/p.jpg?alt=media", filterId: ID }) },
+    $response: { status: 200, headers: { "Content-Type": "application/json" }, body: '{"result":{"errors":["Unable to load filter data"],"status":400}}' },
     $persistentStore: { read: (k) => kv[k] || "", write: (v, k) => { kv[k] = v; return true; } },
     $httpClient: { post(o, cb) { posted = o; cb(null, { status: 200 }, JSON.stringify({ outputUrl: "https://tduc-locket-photobooth.onrender.com/images/" + "c".repeat(48) + ".png", expiresInSeconds: 900, sourceImageCount: 1, slotCount: 1 })); } },
     $done: (v) => { done = v; },
     setTimeout: () => 0, clearTimeout: () => {}, console,
   };
   new Function(...Object.keys(env), read("scripts/tduc-ai-client.js"))(...Object.values(env));
-  return { posted, out: JSON.parse(done.response.body).result.outputUrl };
+  return { posted, out: JSON.parse(done.body).result.outputUrl };
 }
 
 test("client: allowed account composes on the backend", () => {

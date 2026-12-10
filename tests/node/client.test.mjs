@@ -11,12 +11,19 @@ const BACKEND = "https://tduc-locket-photobooth.onrender.com";
 const AI_URL = "https://api.locketcamera.com/generateFilteredImage";
 const PHOTO = "https://firebasestorage.googleapis.com/v0/b/x/o/p.jpg?alt=media";
 
-function run(requestBody, { backendResponse, store } = {}) {
+function run(requestBody, { backendResponse, store, upstreamResponse, omitRequestBody } = {}) {
   let posted = null;
   const kv = store || {};
   let doneValue = null;
+  const reqObj = { url: AI_URL, method: "POST" };
+  if (!omitRequestBody) reqObj.body = JSON.stringify(requestBody);
   const sandbox = {
-    $request: { url: AI_URL, method: "POST", body: JSON.stringify(requestBody) },
+    $request: reqObj,
+    $response: upstreamResponse || {
+      status: 200,
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({ result: { errors: ["Unable to load filter data"], status: 400 } }),
+    },
     $persistentStore: { read: (k) => kv[k] || "", write: (v, k) => { kv[k] = v; return true; } },
     $httpClient: {
       post(opts, cb) {
@@ -56,7 +63,7 @@ test("Multi-shot Photobooth: shots 1..3 return progress cards, shot 4 composes a
   for (let k = 1; k <= 3; k++) {
     const { posted, doneValue } = run({ imageUrl: PHOTOS[k - 1], filterId: "photobooth_4cut" }, { store });
     assert.equal(posted, null, "no backend call before the last shot");
-    const out = JSON.parse(doneValue.response.body).result.outputUrl;
+    const out = JSON.parse(doneValue.body).result.outputUrl;
     assert.ok(out.endsWith("/assets/booth/shot_" + k + "_of_4.jpg"), out);
   }
   const { posted, doneValue } = run({ imageUrl: PHOTOS[3], filterId: "photobooth_4cut" }, { store, backendResponse: composeOk(4, 4) });
@@ -65,21 +72,21 @@ test("Multi-shot Photobooth: shots 1..3 return progress cards, shot 4 composes a
   assert.equal(body.presetId, "photobooth_4cut");
   assert.deepEqual(body.imageUrls, PHOTOS);
   assert.equal(body.effectId, undefined);
-  assert.ok(JSON.parse(doneValue.response.body).result.outputUrl.includes("/images/"));
+  assert.ok(JSON.parse(doneValue.body).result.outputUrl.includes("/images/"));
   assert.equal(store.tduc_pb_session, "", "session cleared after composing");
   // Locket retrying the final shot gets the finished frame back, not a new session.
   const again = run({ imageUrl: PHOTOS[3], filterId: "photobooth_4cut" }, { store });
   assert.equal(again.posted, null);
-  assert.ok(JSON.parse(again.doneValue.response.body).result.outputUrl.includes("/images/"));
+  assert.ok(JSON.parse(again.doneValue.body).result.outputUrl.includes("/images/"));
 });
 
 test("Multi-shot: the same photo sent twice counts once; another frame starts over", () => {
   const store = {};
   run({ imageUrl: PHOTOS[0], filterId: "photobooth_4cut" }, { store });
   const dup = run({ imageUrl: PHOTOS[0], filterId: "photobooth_4cut" }, { store });
-  assert.ok(JSON.parse(dup.doneValue.response.body).result.outputUrl.endsWith("shot_1_of_4.jpg"));
+  assert.ok(JSON.parse(dup.doneValue.body).result.outputUrl.endsWith("shot_1_of_4.jpg"));
   const other = run({ imageUrl: PHOTOS[1], filterId: "pb_strawberry" }, { store });
-  assert.ok(JSON.parse(other.doneValue.response.body).result.outputUrl.endsWith("shot_1_of_4.jpg"));
+  assert.ok(JSON.parse(other.doneValue.body).result.outputUrl.endsWith("shot_1_of_4.jpg"));
   assert.equal(JSON.parse(store.tduc_pb_session).p, "frame_berry_days", "alias resolved");
 });
 
@@ -87,7 +94,7 @@ test("Multi-shot: an expired session (over 10 minutes) starts over", () => {
   const store = { tduc_pb_session: JSON.stringify({ p: "photobooth_4cut", u: PHOTOS.slice(0, 3), t: Date.now() - 700000 }) };
   const { posted, doneValue } = run({ imageUrl: PHOTOS[3], filterId: "photobooth_4cut" }, { store });
   assert.equal(posted, null);
-  assert.ok(JSON.parse(doneValue.response.body).result.outputUrl.endsWith("shot_1_of_4.jpg"));
+  assert.ok(JSON.parse(doneValue.body).result.outputUrl.endsWith("shot_1_of_4.jpg"));
 });
 
 test("Single-slot frame composes immediately", () => {
@@ -96,32 +103,40 @@ test("Single-slot frame composes immediately", () => {
   assert.equal(JSON.parse(posted.body).imageUrl, PHOTO);
 });
 
-test("Successful backend response is rewritten to a native Locket result", () => {
+test("Successful backend response is rewritten in http-response (body-only on 200, status+body on non-200)", () => {
   const { doneValue } = run({ imageUrl: PHOTO, filterId: "stk_minecraft" });
-  assert.ok(doneValue && doneValue.response, "a response was produced");
-  assert.equal(doneValue.response.status, 200);
-  const payload = JSON.parse(doneValue.response.body);
+  assert.ok(doneValue && typeof doneValue.body === "string" && !("response" in doneValue), "http-response body rewrite");
+  const payload = JSON.parse(doneValue.body);
+  assert.deepEqual(Object.keys(payload), ["result"], "strict Firebase Callable top-level {result}");
   assert.ok(payload.result.outputUrl.includes("/images/"));
+
+  const non200 = run({ imageUrl: PHOTO, filterId: "stk_minecraft" }, {
+    upstreamResponse: { status: 400, headers: { "Content-Length": "63" }, body: '{"error":{"status":"INVALID_ARGUMENT"}}' },
+  });
+  assert.equal(non200.doneValue.status, 200);
+  assert.ok(!("Content-Length" in non200.doneValue.headers));
+  assert.ok(JSON.parse(non200.doneValue.body).result.outputUrl.includes("/images/"));
 });
 
 test("Unchanged output (echo of input) is NOT reported as success", () => {
   const echo = { status: 200, body: JSON.stringify({ outputUrl: PHOTO, expiresInSeconds: 900 }) };
   const { doneValue } = run({ imageUrl: PHOTO, filterId: "stk_minecraft" }, { backendResponse: echo });
   // Client passes through (empty $done) instead of claiming a fake AI image.
-  assert.ok(doneValue && !doneValue.response && Object.keys(doneValue).length === 0);
+  assert.ok(doneValue && !doneValue.body && Object.keys(doneValue).length === 0);
 });
 
 test("Non-Locket URL is ignored (passes through)", () => {
   let done = "unset";
   const sandbox = {
     $request: { url: "https://example.com/other", method: "POST", body: "{}" },
-    $persistentStore: { read: (k) => kv[k] || "", write: (v, k) => { kv[k] = v; return true; } },
+    $response: { status: 200, body: "{}" },
+    $persistentStore: { read: () => "", write: () => true },
     $httpClient: { post: () => { throw new Error("should not be called"); } },
     $done: (v) => { done = v; }, setTimeout: () => 0, clearTimeout: () => {}, console,
   };
   vm.createContext(sandbox);
   vm.runInContext(SRC, sandbox);
-  assert.ok(done && !done.response && Object.keys(done).length === 0);
+  assert.ok(done && !done.body && Object.keys(done).length === 0);
 });
 
 test("AI effect sends its canonical effectId (alias resolved)", () => {
@@ -189,36 +204,47 @@ test("Identical repeat request reuses the result instead of spending AI quota ag
   assert.ok(first.posted, "first request calls the backend");
   const second = run({ imageUrl: PHOTO, filterId: "stk_minecraft" }, { store });
   assert.equal(second.posted, null, "duplicate must not call the backend");
-  assert.equal(second.doneValue.response.status, 200);
+  assert.ok(JSON.parse(second.doneValue.body).result.outputUrl.includes("/images/"));
   const third = run({ imageUrl: PHOTO, filterId: "stk_rose_flower" }, { store });
   assert.ok(third.posted, "a different effect is a new request");
 });
 
-test("Probe mode passes 1 request through to Locket real server and resp logger records schema safely", () => {
-  const store = { LOCKET_AI_MODE: "probe" };
-  const first = run({ data: { image_url: PHOTO, filter_id: "stk_rose_flower", filter_type: "normal", prompt: "rose" } }, { store });
-  assert.equal(first.posted, null, "probe mode must not call custom backend");
-  assert.ok(first.doneValue && !first.doneValue.response && Object.keys(first.doneValue).length === 0, "probe mode passes request through untouched");
-  assert.equal(store.LOCKET_AI_MODE, "", "probe mode is one-shot");
+test("tduc-ai-req.js hands request body to http-response when $request.body is omitted, and Probe records upstream schema", () => {
+  const store = {};
+  const reqSrc = readFileSync(new URL("../../scripts/tduc-ai-req.js", import.meta.url), "utf8");
+  let reqDone = null;
+  const payload = { data: { image_url: PHOTO, filter_id: "stk_minecraft", filter_type: "normal", prompt: "pixel" } };
+  vm.runInNewContext(reqSrc, {
+    $request: { url: AI_URL, method: "POST", headers: { Authorization: "Bearer secret" }, body: JSON.stringify(payload) },
+    $persistentStore: { read: (k) => store[k] || "", write: (v, k) => { store[k] = v; return true; } },
+    $done: (v) => { reqDone = v; },
+  });
+  assert.ok(reqDone && Object.keys(reqDone).length === 0, "tduc-ai-req.js never modifies request");
+  assert.ok(store.LOCKET_AI_PENDING_REQ, "pending req saved");
 
-  // Simulate Locket real server response captured by tduc-ai-resp.js
-  const respSrc = readFileSync(new URL("../../scripts/tduc-ai-resp.js", import.meta.url), "utf8");
-  let respDone = null;
-  vm.runInNewContext(respSrc, {
-    $response: {
+  // Run http-response with $request.body omitted (Shadowrocket fallback)
+  const res = run(null, { store, omitRequestBody: true });
+  assert.ok(res.posted, "backend called using saved pending request");
+  assert.equal(store.LOCKET_AI_PENDING_REQ, "", "pending req cleared immediately");
+  assert.ok(JSON.parse(res.doneValue.body).result.outputUrl.includes("/images/"));
+
+  // Probe mode in http-response records upstream response safely and passes through
+  store.LOCKET_AI_MODE = "probe";
+  const probed = run(payload, {
+    store,
+    upstreamResponse: {
       status: 200,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ result: { data: { some_new_field: "https://storage.googleapis.com/b/out.jpg?token=secret123", access_token: "secretJWT" } } }),
     },
-    $persistentStore: { read: (k) => store[k] || "", write: (v, k) => { store[k] = v; return true; } },
-    $done: (v) => { respDone = v; },
   });
-  assert.ok(respDone && Object.keys(respDone).length === 0);
+  assert.equal(probed.posted, null, "probe mode must not call custom backend");
+  assert.ok(probed.doneValue && !probed.doneValue.body && Object.keys(probed.doneValue).length === 0);
+  assert.equal(store.LOCKET_AI_MODE, "", "probe mode is one-shot");
   assert.ok(store.LOCKET_AI_LAST_REAL_RESP.includes("some_new_field"));
   assert.ok(!store.LOCKET_AI_LAST_REAL_RESP.includes("secret123"), "query token redacted");
   assert.ok(!store.LOCKET_AI_LAST_REAL_RESP.includes("secretJWT"), "token field redacted");
 
-  // Verify status page ?action=probe arms probe and renders logs
   const statusSrc = readFileSync(new URL("../../scripts/tduc-status.js", import.meta.url), "utf8");
   let pageDone = null;
   vm.runInNewContext(statusSrc, {

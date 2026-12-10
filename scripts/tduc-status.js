@@ -102,7 +102,7 @@
             'a.btn.alt{background:#d8cfb8;color:#25241f}' +
             'pre{background:#1e1d19;color:#f3eee2;padding:12px;border-radius:8px;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-all;overflow:auto;max-height:420px}' +
             'code{background:#e0d8c4;padding:2px 6px;border-radius:6px;word-break:break-all}</style>' +
-            '<main><h1>Tduc Locket 💛 <small style="font-size:14px;font-weight:400">r32 Log Reader</small></h1>' +
+            '<main><h1>Tduc Locket 💛 <small style="font-size:14px;font-weight:400">r33 Log Reader</small></h1>' +
             (mode === "probe"
                 ? '<div class="card warn"><b>🔍 ĐANG BẬT BẮT LOG GỐC (1 LẦN):</b><br>Mở Locket → bấm chọn <b>1 filter gốc của Locket</b> (vd: <i>Ngậm Hoa Hồng, Disco, Cutesy, Practical Magic 2</i>) → đợi báo kết quả rồi quay lại đây bấm <b>Tải lại log</b>. <a href="http://tduc-locket.invalid/?action=normal">Huỷ</a></div>'
                 : '') +

@@ -1033,6 +1033,39 @@
         return { code: hasId ? "unknown_preset" : "prompt_missing" };
     }
 
+    function describeResp(raw) {
+        function safeStr(k, s) {
+            var key = String(k || "").toLowerCase();
+            if (/token|auth|secret|key|cookie|jwt|password/.test(key)) return "<redacted len=" + s.length + ">";
+            if (/^https?:\/\//i.test(s)) {
+                var m = /^(https?:\/\/[^\/?#]+)(\/[^?#]*)?/.exec(s);
+                var p = (m && m[2]) || "";
+                var tail = p.length > 28 ? "/..." + p.slice(-24) : p;
+                return "<url len=" + s.length + " " + (m ? m[1] + tail : "http") + (s.indexOf("?") >= 0 ? "?..." : "") + ">";
+            }
+            if (s.length > 120) return "<string len=" + s.length + " head=" + JSON.stringify(s.slice(0, 32)) + "...>";
+            return JSON.stringify(s);
+        }
+        function walk(node, key, depth) {
+            if (depth > 5) return "<max_depth>";
+            if (node === null) return "null";
+            var t = typeof node;
+            if (t === "string") return safeStr(key, node);
+            if (t === "number" || t === "boolean") return String(node);
+            if (Array.isArray(node)) return "Array(" + node.length + ")[" + (node.length ? walk(node[0], key, depth + 1) : "") + "]";
+            if (t === "object") {
+                var ks = Object.keys(node), parts = [];
+                for (var i = 0; i < Math.min(ks.length, 20); i++) parts.push(ks[i] + ": " + walk(node[ks[i]], ks[i], depth + 1));
+                return "{ " + parts.join(", ") + " }";
+            }
+            return t;
+        }
+        if (!raw) return "<empty body>";
+        try { return walk(JSON.parse(raw), "", 0); } catch (e) {
+            return "<non-json len=" + raw.length + " head=" + JSON.stringify(raw.slice(0, 80)) + ">";
+        }
+    }
+
     function nativeResponse(outputUrl) {
         var urls = {
             outputUrl: outputUrl, output_url: outputUrl, outputURL: outputUrl,
@@ -1042,22 +1075,62 @@
             generatedImageUrl: outputUrl, generated_image_url: outputUrl,
             downloadUrl: outputUrl, download_url: outputUrl, downloadURL: outputUrl
         };
-        var res = Object.assign({ status: 200, success: true, data: urls }, urls);
-        return {
-            response: {
-                status: 200,
-                headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
-                body: JSON.stringify(Object.assign({ result: res }, res))
-            }
-        };
+        var bodyStr = JSON.stringify({
+            result: Object.assign({ status: 200, data: urls }, urls)
+        });
+        var upStatus = Number((typeof $response !== "undefined" && $response && ($response.status || $response.statusCode)) || 0);
+        if (upStatus === 200) {
+            return { body: bodyStr };
+        }
+        var hdrs = Object.assign({}, (typeof $response !== "undefined" && $response && $response.headers) || {});
+        Object.keys(hdrs).forEach(function (k) {
+            if (/^content-(?:length|encoding|type)$/i.test(k)) delete hdrs[k];
+        });
+        hdrs["Content-Type"] = "application/json; charset=utf-8";
+        return { status: 200, headers: hdrs, body: bodyStr };
     }
 
     try {
-        if (typeof $response !== "undefined" || typeof $request === "undefined" || !$request) return finish({});
-        if (typeof $request.url !== "string" || !endpointPattern.test($request.url)) return finish({});
+        if (typeof $response === "undefined" || !$response || typeof $request === "undefined" || !$request) return finish({});
+        var pending = null;
+        if (typeof $persistentStore !== "undefined" && typeof $persistentStore.read === "function") {
+            try {
+                var rawPending = $persistentStore.read("LOCKET_AI_PENDING_REQ") || "";
+                if (rawPending) {
+                    $persistentStore.write("", "LOCKET_AI_PENDING_REQ");
+                    var parsedPending = JSON.parse(rawPending);
+                    if (parsedPending && Date.now() - Number(parsedPending.t || 0) < 30000) pending = parsedPending;
+                }
+            } catch (ignoredPending) {}
+        }
+        var reqUrl = (typeof $request.url === "string" && $request.url) || (pending && pending.u) || "";
+        if (!reqUrl || !endpointPattern.test(reqUrl)) return finish({});
+
+        var upSt = $response.status || $response.statusCode || "?";
+        var upRaw = typeof $response.body === "string" ? $response.body : "";
+        var upEntry = "[UPSTREAM-RESP] status=" + upSt + " len=" + upRaw.length + " body=" + describeResp(upRaw);
+        appendLog(upEntry);
+
+        var mode = "";
+        try { mode = String($persistentStore.read("LOCKET_AI_MODE") || ""); } catch (ignoredMode) {}
+        if (mode === "probe") {
+            try {
+                $persistentStore.write("", "LOCKET_AI_MODE");
+                $persistentStore.write(upEntry, "LOCKET_AI_LAST_REAL_RESP");
+            } catch (ignoredReset) {}
+            appendLog("[PROBE] Giữ nguyên Response gốc từ server Locket.");
+            diagnostic("request", "probe_passthrough");
+            return finish({});
+        }
+
         diagnostic("request", "received");
-        if ($request.method && String($request.method).toUpperCase() !== "POST") return pass("request", "unsupported_method");
-        if (typeof $request.body !== "string" || !$request.body || $request.body.length > 65536) return pass("request", "invalid_body");
+        var reqMethod = ($request.method && String($request.method)) || (pending && pending.m) || "POST";
+        if (reqMethod.toUpperCase() !== "POST") return pass("request", "unsupported_method");
+        var reqBody = (typeof $request.body === "string" && $request.body) ? $request.body : ((pending && pending.b) || "");
+        if (!reqBody || reqBody.length > 65536) {
+            appendLog("[REQ-ERR] invalid_body len=" + (reqBody ? reqBody.length : 0));
+            return pass("request", "invalid_body");
+        }
         if (typeof $persistentStore === "undefined" || typeof $persistentStore.read !== "function") return pass("configuration", "store_unavailable");
         if (typeof $httpClient === "undefined" || typeof $httpClient.post !== "function" || typeof setTimeout !== "function") return pass("configuration", "runtime_unavailable");
 
@@ -1069,27 +1142,17 @@
         if (!endpoint) return pass("configuration", "endpoint_invalid");
 
         var body;
-        try { body = JSON.parse($request.body); } catch (invalidJson) { appendLog("[REQ-ERR] invalid_json len=" + $request.body.length); return pass("input", "invalid_json"); }
+        try { body = JSON.parse(reqBody); } catch (invalidJson) { appendLog("[REQ-ERR] invalid_json len=" + reqBody.length); return pass("input", "invalid_json"); }
         if (!record(body)) return pass("input", "invalid_json");
         try {
             // Log only endpoint path and JSON key names (never values, URLs or tokens) for diagnosis.
             var rk = Object.keys(body).slice(0, 12).join(",");
             var dk = record(body.data) ? Object.keys(body.data).slice(0, 12).join(",") : "";
-            var rhost = String($request.url || "").replace(/^https?:\/\//i, "").split("?")[0].slice(0, 80);
+            var rhost = String(reqUrl).replace(/^https?:\/\//i, "").split("?")[0].slice(0, 80);
             $persistentStore.write(rhost + " | keys=[" + rk + "]" + (dk ? " data=[" + dk + "]" : ""), "LOCKET_AI_REQ_SHAPE");
-            var hkeys = Object.keys($request.headers || {}).slice(0, 15).join(",");
-            appendLog("[REQ] " + summarizeReq(body, $request.url) + "\n  reqHeaders=[" + hkeys + "]");
+            var hkeys = ($request.headers ? Object.keys($request.headers) : ((pending && pending.h) || [])).slice(0, 15).join(",");
+            appendLog("[REQ] " + summarizeReq(body, reqUrl) + "\n  reqHeaders=[" + hkeys + "]");
         } catch (ignoredShape) {}
-
-        // One-shot Probe mode: let 1 request reach Locket's real server so tduc-ai-resp.js captures its real response schema.
-        var mode = "";
-        try { mode = String($persistentStore.read("LOCKET_AI_MODE") || ""); } catch (ignoredMode) {}
-        if (mode === "probe") {
-            try { $persistentStore.write("", "LOCKET_AI_MODE"); } catch (ignoredReset) {}
-            appendLog("[PROBE] Đi thẳng tới server gốc Locket (không mock) để bắt cấu trúc Response thật.");
-            diagnostic("request", "probe_passthrough");
-            return finish({});
-        }
         var inputs = readInputs(body);
         if (inputs.code) return pass("input", inputs.code);
         var selected = readPrompt(body);
@@ -1205,7 +1268,7 @@
                 } else diagnostic("result", result.processing === "filter" ? "filter_success" : "success");
                 try { $persistentStore.write(JSON.stringify({ k: fingerprint, u: outputUrl, t: Date.now(), s: boothShot, p: selected.presetId || null }), "tduc_ai_last"); } catch (ignoredWrite) {}
                 var mock = nativeResponse(outputUrl);
-                appendLog("[MOCK-DONE] HTTP 200 (" + elapsed + "ms) out=" + output.path + " mockBytes=" + mock.response.body.length);
+                appendLog("[RESP-DONE] HTTP 200 (" + elapsed + "ms) out=" + output.path + " bodyBytes=" + mock.body.length);
                 return finish(mock);
             } catch (error) {
                 return pass("backend", "invalid_response");
