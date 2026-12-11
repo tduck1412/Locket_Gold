@@ -31,7 +31,8 @@
   input, select, textarea { width:100%; background:#100f0c; color:var(--text); border:1px solid var(--line); border-radius:10px; padding:9px; font:inherit }
   .row { display:flex; gap:10px; flex-wrap:wrap; align-items:end } .row > * { flex:1 1 180px }
   .out img { max-width:100%; border-radius:12px; border:1px solid var(--line) }
-  .msg { padding:10px 12px; border-radius:10px; margin:10px 0; background:#231f17 } .msg.bad { color:var(--bad) } .msg.ok { color:var(--ok) }
+  .msg { padding:10px 12px; border-radius:10px; margin:10px 0; background:#231f17 } .msg.bad { color:var(--bad) } .msg.ok { color:var(--ok) } .msg.warn { color:var(--warn) }
+  .btn.danger { color:var(--bad); border-color:#5a2b2b }
   .hidden { display:none } .filters-tools { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px } .filters-tools > * { flex:1 1 160px }
   code { background:#100f0c; padding:1px 5px; border-radius:6px }
   pre { white-space:pre-wrap; word-break:break-all; background:#100f0c; padding:10px; border-radius:10px; font-size:12px; max-height:260px; overflow:auto }
@@ -42,6 +43,7 @@
   <h1>Tduc Studio <small>Locket Gold by Tduc</small></h1>
   <nav id="tabs" class="hidden">
     <button data-tab="overview" class="on">Tổng quan</button>
+    <button data-tab="users">Người dùng</button>
     <button data-tab="booths">Photobooth</button>
     <button data-tab="filters">Filter</button>
     <button data-tab="lab">Phòng thử</button>
@@ -60,6 +62,33 @@
   </section>
 
   <section id="overview" class="hidden"></section>
+
+  <section id="users" class="hidden">
+    <div id="uStorage"></div>
+    <div class="card">
+      <h3 style="margin-top:0">Thêm / cập nhật người dùng</h3>
+      <div class="row">
+        <div><label for="uName">Username</label><input id="uName" maxlength="41" placeholder="vd: tduc_1412"></div>
+        <div><label for="uExp">Hết hạn (trống = vĩnh viễn)</label><input id="uExp" type="date"></div>
+        <div><label for="uNote">Ghi chú</label><input id="uNote" maxlength="80" placeholder="Tên hoặc ghi chú"></div>
+      </div>
+      <p style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn primary" id="uSave">Lưu người dùng</button>
+        <button class="btn" id="uClear" type="button">Xoá ô nhập</button>
+      </p>
+      <div id="uMsg"></div>
+    </div>
+    <div class="filters-tools">
+      <input id="uSearch" placeholder="Tìm theo username hoặc ghi chú">
+      <button class="btn" id="uReload" style="flex:0 0 auto">Làm mới</button>
+    </div>
+    <div class="card" style="padding:6px 10px;overflow-x:auto">
+      <table>
+        <thead><tr><th>Username</th><th>Trạng thái</th><th>Hết hạn</th><th>Ghi chú</th><th>Ngày thêm</th><th></th></tr></thead>
+        <tbody id="uRows"></tbody>
+      </table>
+    </div>
+  </section>
 
   <section id="booths" class="hidden">
     <div class="filters-tools">
@@ -119,7 +148,7 @@
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   let token = sessionStorage.getItem("tducstudio") || "";
-  let presets = [], filtersData = [];
+  let presets = [], filtersData = [], usersState = { users: [], activeCount: 0, count: 0, storage: "local", storageNote: "", enforced: false };
 
   async function api(path, body) {
     const opt = { headers: { Authorization: "Bearer " + token } };
@@ -136,7 +165,7 @@
   const msg = (el, text, kind) => { $(el).innerHTML = text ? `<div class="msg ${kind || ""}">${esc(text)}</div>` : ""; };
 
   function show(tab) {
-    for (const s of ["overview", "booths", "filters", "lab", "draft"]) $(s).classList.toggle("hidden", s !== tab);
+    for (const s of ["overview", "users", "booths", "filters", "lab", "draft"]) $(s).classList.toggle("hidden", s !== tab);
     document.querySelectorAll("#tabs button[data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === tab));
   }
   function logout() { sessionStorage.removeItem("tducstudio"); token = ""; $("tabs").classList.add("hidden"); show(""); $("login").classList.remove("hidden"); }
@@ -157,6 +186,7 @@
     const pb = ov.photobooth, ls = ov.libraryStatus || {};
     $("overview").innerHTML = `
       <div class="grid">
+        <div class="card stat"><b id="ovUsers">${ov.allowedUsers ?? 0}</b><span>người dùng đang mở</span></div>
         <div class="card stat"><b>${ov.filtersInMenu}</b><span>mục trong menu Locket</span></div>
         <div class="card stat"><b>${ov.photoboothTotal}</b><span>khung &amp; Photobooth</span></div>
         <div class="card stat"><b>${pb["1"]} · ${pb["2"]} · ${pb["3"]} · ${pb["4"]}</b><span>khung 1 · 2 · 3 · 4 ảnh</span></div>
@@ -166,9 +196,68 @@
       </div>
       <div class="card"><h3 style="margin-top:0">Nhóm trong menu</h3><table><tbody>${ov.groups.map((g) => `<tr><td>${esc(g.title)}</td><td style="text-align:right">${g.count}</td></tr>`).join("")}</tbody></table>
       <p style="color:var(--mute)">AI: ${esc((ov.providers || []).join(" → ") || "chưa cấu hình")}</p></div>`;
-    presets = await api("/studio/api/presets");
-    filtersData = await api("/studio/api/filters");
-    renderBooths(); renderFilters(); fillLab(); show("overview");
+    [presets, filtersData, usersState] = await Promise.all([
+      api("/studio/api/presets"),
+      api("/studio/api/filters"),
+      api("/studio/api/users"),
+    ]);
+    renderUsers(); renderBooths(); renderFilters(); fillLab(); show("overview");
+  }
+
+  function renderUsers() {
+    if ($("ovUsers")) $("ovUsers").textContent = String(usersState.activeCount ?? 0);
+    const kv = usersState.storage === "cloudflare_kv";
+    const gate = usersState.enforced
+      ? "Chế độ kiểm soát: ĐANG BẬT (chỉ username còn hạn mới gọi được API xử lý ảnh)."
+      : "Chế độ kiểm soát: CHƯA BẬT (thêm ít nhất 1 username hoặc đặt USER_ALLOWLIST_ENFORCE=true để bật chặn).";
+    $("uStorage").innerHTML = `<div class="msg ${kv ? "ok" : "warn"}"><b>${kv ? "Lưu vĩnh viễn (Cloudflare KV)" : "Lưu tạm thời trên Render"}:</b> ${esc(usersState.storageNote)}<br><span style="color:var(--mute)">${esc(gate)} · Đang mở: <b>${usersState.activeCount || 0}</b> / Tổng: <b>${usersState.count || 0}</b></span></div>`;
+    const q = $("uSearch").value.trim().toLowerCase();
+    const list = (usersState.users || []).filter((u) => !q || (u.username + " " + (u.note || "")).toLowerCase().includes(q));
+    $("uRows").innerHTML = list.map((u) => `<tr>
+      <td><b>@${esc(u.username)}</b>${u.fromEnv ? ' <span style="color:var(--mute);font-size:11px">(env)</span>' : ""}</td>
+      <td class="${u.active ? "PASS" : "FAIL"}">${u.active ? "Đang mở" : "Hết hạn"}</td>
+      <td>${u.expiresAt ? esc(u.expiresAt) : '<span style="color:var(--mute)">Vĩnh viễn</span>'}</td>
+      <td>${esc(u.note || "")}</td>
+      <td style="color:var(--mute)">${esc(u.addedAt || "")}</td>
+      <td style="text-align:right;white-space:nowrap">
+        <button class="btn" data-uedit="${esc(u.username)}">Sửa</button>
+        ${u.fromEnv ? "" : `<button class="btn danger" data-udel="${esc(u.username)}">Xoá</button>`}
+      </td>
+    </tr>`).join("") || '<tr><td colspan="6" style="color:var(--mute)">Chưa có người dùng nào trong danh sách.</td></tr>';
+  }
+
+  async function saveUser() {
+    const username = $("uName").value.trim();
+    if (!username) return msg("uMsg", "Nhập username trước.", "bad");
+    msg("uMsg", "Đang lưu…");
+    try {
+      usersState = await api("/studio/api/users", {
+        action: "add",
+        username,
+        expiresAt: $("uExp").value.trim() || null,
+        note: $("uNote").value.trim(),
+      });
+      $("uName").value = ""; $("uExp").value = ""; $("uNote").value = "";
+      msg("uMsg", "Đã lưu người dùng.", "ok");
+      renderUsers();
+    } catch (e) { msg("uMsg", e.message, "bad"); }
+  }
+
+  async function removeUser(username) {
+    msg("uMsg", `Đang xoá @${username}…`);
+    try {
+      usersState = await api("/studio/api/users", { action: "remove", username });
+      msg("uMsg", `Đã xoá @${username}.`, "ok");
+      renderUsers();
+    } catch (e) { msg("uMsg", e.message, "bad"); }
+  }
+
+  async function reloadUsers() {
+    try {
+      usersState = await api("/studio/api/users");
+      renderUsers();
+      msg("uMsg", "");
+    } catch (e) { msg("uMsg", e.message, "bad"); }
   }
 
   function renderBooths() {
@@ -245,6 +334,23 @@
   $("logout").onclick = logout;
   document.querySelectorAll("#tabs button[data-tab]").forEach((b) => (b.onclick = () => show(b.dataset.tab)));
   $("boothCount").onchange = renderBooths; $("boothSearch").oninput = renderBooths;
+  $("uSave").onclick = saveUser;
+  $("uName").onkeydown = (e) => { if (e.key === "Enter") saveUser(); };
+  $("uClear").onclick = () => { $("uName").value = ""; $("uExp").value = ""; $("uNote").value = ""; msg("uMsg", ""); };
+  $("uSearch").oninput = renderUsers;
+  $("uReload").onclick = reloadUsers;
+  $("uRows").onclick = (e) => {
+    const edit = e.target.dataset.uedit, del = e.target.dataset.udel;
+    if (edit) {
+      const u = (usersState.users || []).find((x) => x.username === edit);
+      if (!u) return;
+      $("uName").value = u.username; $("uExp").value = u.expiresAt || ""; $("uNote").value = u.note || "";
+      $("uExp").focus();
+      msg("uMsg", `Đang sửa @${u.username} — bấm "Lưu người dùng" để cập nhật.`);
+    } else if (del) {
+      removeUser(del);
+    }
+  };
   $("filterGroup").onchange = renderFilters; $("filterStatus").onchange = renderFilters; $("filterSearch").oninput = renderFilters;
   $("boothGrid").onclick = (e) => { const t = e.target.closest(".tile"); if (!t) return; $("labMode").value = "compose"; labMode(); $("labPreset").value = t.dataset.id; show("lab"); };
   $("filterRows").onclick = (e) => { const id = e.target.dataset.try; if (!id) return; $("labMode").value = "filter"; labMode(); $("labEffect").value = id; show("lab"); };

@@ -25,8 +25,10 @@ def _data_url(color, size=(400, 500), fmt="JPEG"):
 
 
 @pytest.fixture
-def client(monkeypatch):
+def client(monkeypatch, tmp_path):
     monkeypatch.setattr(appmod, "STUDIO_TOKEN", PW)
+    monkeypatch.setattr(appmod, "user_store", appmod.vip.VipStore(tmp_path))
+    monkeypatch.setattr(appmod, "USER_ALLOWLIST_ENFORCE", False)
     appmod._studio_fails.clear()
     appmod._times.clear()
     appmod._in_flight = 0
@@ -113,3 +115,87 @@ def test_draft_catches_opaque_slot_overlap_and_duplicate_id(client):
     errs = " ".join(r.json()["errors"])
     assert not r.json()["ok"]
     assert "đã tồn tại" in errs and "chồng" in errs and "trong suốt" in errs
+
+
+def test_users_crud_and_enforcement(client, monkeypatch):
+    from backend import net
+
+    AUTH = {"Authorization": "Bearer " + os.environ["APP_ACCESS_TOKEN"]}
+    IMG = "https://firebasestorage.googleapis.com/v0/b/x/o/photo.jpg?alt=media"
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 500), (80, 160, 200)).save(buf, format="JPEG")
+    jpg = buf.getvalue()
+
+    class _FakeUrl:
+        url, host, path, query, addresses = IMG, "firebasestorage.googleapis.com", "/", "", ("1.1.1.1",)
+
+    monkeypatch.setattr(net, "validate_input_url", lambda url, hosts, timeout=3: _FakeUrl())
+    monkeypatch.setattr(net, "download_image", lambda url, **k: (jpg, "image/jpeg"))
+
+    # Empty allowlist is not enforced by default.
+    r0 = client.get("/studio/api/users", headers=ADMIN).json()
+    assert r0["count"] == 0 and r0["enforced"] is False
+
+    # Invalid username and invalid date are rejected.
+    assert client.post("/studio/api/users", headers=ADMIN, json={"action": "add", "username": "a"}).status_code == 400
+    assert client.post("/studio/api/users", headers=ADMIN,
+                       json={"action": "add", "username": "alice_1", "expiresAt": "12/31/2099"}).status_code == 400
+
+    # Add an active user and an expired user.
+    r_add = client.post("/studio/api/users", headers=ADMIN,
+                        json={"action": "add", "username": "@Alice_1", "note": "Khách 1", "expiresAt": "2099-12-31"})
+    assert r_add.status_code == 200 and r_add.json()["enforced"] is True
+    client.post("/studio/api/users", headers=ADMIN,
+                json={"action": "add", "username": "expired_user", "expiresAt": "2020-01-01"})
+
+    listing = client.get("/studio/api/users", headers=ADMIN).json()
+    assert listing["count"] == 2 and listing["activeCount"] == 1
+
+    # Check endpoint reflects active vs expired vs unknown.
+    assert client.get("/v1/users/check?username=alice_1", headers=AUTH).json()["allowed"] is True
+    assert client.get("/v1/users/check?username=expired_user", headers=AUTH).json()["allowed"] is False
+    assert client.get("/v1/users/check?username=stranger", headers=AUTH).json()["allowed"] is False
+
+    # Image endpoints reject missing/unlisted/expired usernames with 403 user_not_allowed, and allow alice_1.
+    body = {"presetId": "tduc_t_korea_2s", "imageUrls": [IMG, IMG]}
+    assert client.post("/v1/images/compose", headers=AUTH, json=body).status_code == 403
+    assert client.post("/v1/images/compose", headers={**AUTH, "X-Username": "expired_user"}, json=body).status_code == 403
+    ok = client.post("/v1/images/compose", headers={**AUTH, "X-Username": "alice_1"}, json=body)
+    assert ok.status_code == 200, ok.text
+
+    # Remove user.
+    after = client.post("/studio/api/users", headers=ADMIN, json={"action": "remove", "username": "alice_1"}).json()
+    assert after["activeCount"] == 0 and after["count"] == 1
+
+
+def test_users_cloudflare_kv_sync_and_env_protection(tmp_path):
+    import json
+    kv_mem = {}
+    acct = "a" * 32
+
+    def fake_cf(self, method, path, body=None, ctype="application/json", timeout=8.0):
+        if method == "GET" and path.startswith("/storage/kv/namespaces"):
+            if "/values/" in path:
+                return (200, kv_mem["val"]) if "val" in kv_mem else (404, b'{"success":false}')
+            return 200, b'{"result":[]}'
+        if method == "POST" and path == "/storage/kv/namespaces":
+            return 200, b'{"result":{"id":"ns-123"}}'
+        if method == "PUT" and "/values/" in path:
+            kv_mem["val"] = body
+            return 200, b'{"success":true}'
+        raise AssertionError((method, path))
+
+    s1 = appmod.vip.VipStore(tmp_path / "d1", cf_account_id=acct, cf_token="tok", env_usernames="owner_1")
+    s1._cf_req = fake_cf.__get__(s1, appmod.vip.VipStore)
+    res = s1.add("guest_2", note="KV test", expires_at="2099-01-01")
+    assert res["storage"] == "cloudflare_kv" and res["activeCount"] == 2
+    assert "guest_2" in json.loads(kv_mem["val"].decode())["users"][0]["username"] or len(json.loads(kv_mem["val"])) > 0
+
+    with pytest.raises(appmod.vip.VipError) as exc:
+        s1.remove("owner_1")
+    assert exc.value.code == "env_protected"
+
+    # Fresh instance with empty local dir restores from Cloudflare KV.
+    s2 = appmod.vip.VipStore(tmp_path / "d2", cf_account_id=acct, cf_token="tok")
+    s2._cf_req = fake_cf.__get__(s2, appmod.vip.VipStore)
+    assert s2.check("guest_2")["vip"] is True

@@ -30,7 +30,7 @@ from fastapi.responses import JSONResponse, Response, HTMLResponse, PlainTextRes
 from PIL import Image, ImageOps
 from starlette.concurrency import run_in_threadpool
 
-from backend import cloudflare, filters, gemini, looks, net, studio
+from backend import cloudflare, filters, gemini, looks, net, studio, vip
 from backend.composition import CompositionError, compose_images, validate_composition_request
 from backend.storage import FileImageStore, image_type
 
@@ -74,6 +74,14 @@ EDIT_DEADLINE = _int_env("EDIT_DEADLINE_MS", 40000, 5000, 110000) / 1000
 DOWNLOAD_TIMEOUT = _int_env("DOWNLOAD_TIMEOUT_MS", 8000, 1000, 15000) / 1000
 
 store = FileImageStore(DATA_DIR, IMAGE_TTL)
+user_store = vip.VipStore(
+    DATA_DIR,
+    cf_account_id=CF_ACCOUNT_ID,
+    cf_token=os.getenv("CF_KV_TOKEN", "").strip() or CF_API_TOKEN,
+    cf_namespace_id=os.getenv("CF_KV_NAMESPACE_ID", ""),
+    env_usernames=os.getenv("ALLOWED_USERNAMES", ""),
+)
+USER_ALLOWLIST_ENFORCE = os.getenv("USER_ALLOWLIST_ENFORCE", "").strip().lower() in ("1", "true", "yes")
 _state_lock = threading.Lock()
 _times: deque[float] = deque()
 _in_flight = 0
@@ -133,6 +141,18 @@ def _check_auth(request: Request):
     expected = "Bearer " + ACCESS_TOKEN
     if not hmac.compare_digest(header, expected):
         raise ApiError(401, "unauthorized", "A valid access token is required.")
+
+
+def _allowlist_enforced() -> bool:
+    return USER_ALLOWLIST_ENFORCE or user_store.list_users()["count"] > 0
+
+
+def _check_user(request: Request):
+    if not _allowlist_enforced():
+        return
+    uname = request.headers.get("x-username", "")
+    if not user_store.check(uname)["vip"]:
+        raise ApiError(403, "user_not_allowed", "Tài khoản chưa được cấp quyền sử dụng dịch vụ.")
 
 
 def _rate_gate():
@@ -255,6 +275,34 @@ async def diag_models(request: Request):
                          "models": models}, headers={"Cache-Control": "no-store"})
 
 
+@app.get("/v1/diagnostics/client-log")
+async def diag_client_log(request: Request):
+    """Sanitized iPhone telemetry line printed directly into Render Logs."""
+    try:
+        _check_auth(request)
+        raw = request.query_params.get("d", "")[:1200]
+        msg = re.sub(r"[\r\n\t]+", " ", raw)
+        log.info("client_log %s", msg)
+        return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+    except ApiError as e:
+        return _err(e.status, e.code, e.message)
+
+
+@app.get("/v1/users/check")
+async def users_check(request: Request):
+    try:
+        _check_auth(request)
+        res = user_store.check(request.query_params.get("username", ""))
+        return JSONResponse({
+            "allowed": res["vip"],
+            "username": res["username"],
+            "expiresAt": res["expiresAt"],
+            "enforced": _allowlist_enforced(),
+        }, headers={"Cache-Control": "no-store"})
+    except ApiError as e:
+        return _err(e.status, e.code, e.message)
+
+
 EFFECT_ID_RE = re.compile(r"[a-z0-9_]{1,100}")
 
 
@@ -264,6 +312,7 @@ async def images_edit(request: Request):
     exists; otherwise the prompt goes to the generative provider chain."""
     try:
         _check_auth(request)
+        _check_user(request)
         body = await _read_json(request)
         image_url = body.get("imageUrl")
         prompt = body.get("prompt")
@@ -379,6 +428,7 @@ def _edit_bytes(data: bytes, mime: str, prompt: str, local_effect: str | None,
 async def images_compose(request: Request):
     try:
         _check_auth(request)
+        _check_user(request)
         body = await _read_json(request)
         extra = set(body) - {"imageUrl", "imageUrls", "presetId"}
         preset_id = body.get("presetId")
@@ -500,16 +550,50 @@ async def studio_get(what: str, request: Request):
     try:
         _studio_auth(request)
         if what == "overview":
-            data = {**studio.overview(), "providers": providers(), "localFilters": len(filters.LOCAL_FILTERS)}
+            data = {
+                **studio.overview(),
+                "providers": providers(),
+                "localFilters": len(filters.LOCAL_FILTERS),
+                "allowedUsers": user_store.list_users()["activeCount"],
+            }
         elif what == "presets":
             data = studio.presets_list()
         elif what == "filters":
             data = studio.filters_list(set(filters.LOCAL_FILTERS))
+        elif what == "users":
+            data = {**user_store.list_users(force_sync=True), "enforced": _allowlist_enforced()}
         else:
             raise ApiError(404, "not_found", "Unknown Studio resource.")
         return JSONResponse(data, headers=STUDIO_HEADERS)
     except ApiError as e:
         return _studio_err(e)
+
+
+@app.post("/studio/api/users")
+async def studio_users(request: Request):
+    try:
+        _studio_auth(request)
+        body = await _studio_json(request)
+        action = body.get("action")
+        try:
+            if action == "add":
+                res = await run_in_threadpool(
+                    user_store.add,
+                    body.get("username", ""),
+                    note=body.get("note", ""),
+                    expires_at=body.get("expiresAt"),
+                )
+            elif action == "remove":
+                res = await run_in_threadpool(user_store.remove, body.get("username", ""))
+            else:
+                raise ApiError(400, "invalid_action", "Chọn thao tác add hoặc remove.")
+        except vip.VipError as e:
+            raise ApiError(e.status, e.code, e.message)
+        return JSONResponse({**res, "enforced": _allowlist_enforced()}, headers=STUDIO_HEADERS)
+    except ApiError as e:
+        return _studio_err(e)
+    except Exception:
+        return _studio_err(ApiError(500, "internal_error", "Cập nhật danh sách người dùng thất bại."))
 
 
 def _catalog_prompt(effect_id: str) -> str | None:
